@@ -13,8 +13,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 SAMPLE_TLE_FILE = DATA_DIR / "sample_tles.txt"
+HISTORY_DB_PATH = Path(
+    os.environ.get("ORBITGUARD_DB_PATH", str(DATA_DIR / "orbitguard_history.db"))
+)
 
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 # --- CelesTrak -----------------------------------------------------------
 # CelesTrak publishes TLE sets grouped by category. "stations" is a small,
@@ -27,6 +31,18 @@ DEFAULT_GROUP = os.environ.get("ORBITGUARD_GROUP", "stations")
 
 # How long a cached TLE file is considered fresh before re-fetching.
 CACHE_TTL_SECONDS = int(os.environ.get("ORBITGUARD_CACHE_TTL", 60 * 60 * 3))  # 3h
+
+# TLEs older than this at assessment time are flagged as stale.
+STALE_TLE_THRESHOLD_HOURS = float(os.environ.get("ORBITGUARD_STALE_TLE_HOURS", 48.0))
+
+# Reference combined hard-body radius (meters) used ONLY when explicitly
+# computing parametric / user-supplied covariance Pc without a custom HBR.
+DEFAULT_HARD_BODY_RADIUS_M = float(os.environ.get("ORBITGUARD_DEFAULT_HBR_M", 10.0))
+
+# --- Physical constants (WGS-84 / EGM-96) ---------------------------------
+EARTH_MU_KM3_S2 = 398600.4418
+EARTH_RADIUS_KM = 6378.137
+EARTH_J2 = 1.08262668e-3
 
 # --- Propagation ---------------------------------------------------------
 DEFAULT_WINDOW_HOURS = float(os.environ.get("ORBITGUARD_WINDOW_HOURS", 72))
