@@ -115,6 +115,67 @@ export function runConjunctionPipeline({
   });
 }
 
+export function startScreeningJob({
+  group = "stations",
+  thresholdKm = 25,
+  windowHours = 72,
+  stepSeconds = 60,
+  useSampleData = false,
+  forceRefresh = false,
+  allowAssumedSigma = false,
+  assumedSigmaKm = null,
+  hardBodyRadiusM = null,
+} = {}) {
+  const payload = {
+    group,
+    threshold_km: Number(thresholdKm),
+    window_hours: Number(windowHours),
+    step_seconds: Number(stepSeconds),
+    use_sample_data: Boolean(useSampleData),
+    force_refresh: Boolean(forceRefresh),
+    allow_assumed_sigma: Boolean(allowAssumedSigma),
+  };
+  if (allowAssumedSigma && assumedSigmaKm != null) {
+    payload.assumed_sigma_km = Number(assumedSigmaKm);
+  }
+  if (hardBodyRadiusM != null) {
+    payload.hard_body_radius_m = Number(hardBodyRadiusM);
+  }
+  return request("/api/conjunctions/jobs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    timeoutMs: 15_000,
+  });
+}
+
+export function getScreeningJob(jobId) {
+  return request(`/api/conjunctions/jobs/${encodeURIComponent(jobId)}`, { timeoutMs: 10_000 });
+}
+
+export function cancelScreeningJob(jobId) {
+  return request(`/api/conjunctions/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+    timeoutMs: 10_000,
+  });
+}
+
+/**
+ * POST /api/cdm/evaluate
+ */
+export function evaluateCdm({ cdmContent, hardBodyRadiusM = null, allowAssumedHbr = false }) {
+  const payload = {
+    cdm_content: cdmContent,
+    allow_assumed_hbr: Boolean(allowAssumedHbr),
+  };
+  if (hardBodyRadiusM != null && Number(hardBodyRadiusM) > 0) {
+    payload.hard_body_radius_m = Number(hardBodyRadiusM);
+  }
+  return request("/api/cdm/evaluate", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 /**
  * POST /api/maneuvers/analyze
  */
@@ -129,6 +190,7 @@ export function analyzeManeuvers({
   stepSeconds = 60,
   thresholdKm = 25,
   targetMissDistanceKm = null,
+  constraints = null,
 } = {}) {
   const payload = {
     run_id: runId || null,
@@ -143,6 +205,9 @@ export function analyzeManeuvers({
   };
   if (targetMissDistanceKm != null && Number(targetMissDistanceKm) > 0) {
     payload.target_miss_distance_km = Number(targetMissDistanceKm);
+  }
+  if (constraints && Object.keys(constraints).length > 0) {
+    payload.constraints = constraints;
   }
   return request("/api/maneuvers/analyze", {
     method: "POST",
@@ -174,6 +239,17 @@ export function searchHistoricalConjunctions({ query = "", noradId = "", limit =
     limit: String(Number(limit)),
   });
   return request(`/api/history/conjunctions?${params}`, { timeoutMs: 15_000 });
+}
+
+/**
+ * GET /api/orbits/positions?run_id=...&t_offset_hours=...
+ */
+export function getOrbitPositions({ runId, tOffsetHours = 0 }) {
+  const params = new URLSearchParams({
+    run_id: String(runId),
+    t_offset_hours: String(Number(tOffsetHours)),
+  });
+  return request(`/api/orbits/positions?${params}`, { timeoutMs: 30_000 });
 }
 
 /**

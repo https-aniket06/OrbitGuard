@@ -136,6 +136,59 @@ def compute_b_plane_pc(
     return pc, b_miss_km, None
 
 
+def resolve_combined_hard_body_radius(
+    radius_a_m: Optional[float] = None,
+    radius_b_m: Optional[float] = None,
+    hard_body_radius_m: Optional[float] = None,
+    hard_body_radius_source: Optional[str] = None,
+    allow_assumed_hbr: bool = False,
+    hbr_convention: str = "SUM_OF_RADII",
+) -> Tuple[Optional[float], str, bool, Optional[str]]:
+    """
+    Resolve combined hard-body radius (meters) with strict provenance.
+
+    Returns (combined_hbr_m, source_description, is_assumed, convention).
+    Never invents spacecraft dimensions when unavailable unless `allow_assumed_hbr=True`.
+    """
+    conv = (hbr_convention or "SUM_OF_RADII").upper()
+    if radius_a_m is not None and radius_b_m is not None and radius_a_m > 0 and radius_b_m > 0:
+        if conv == "RSS":
+            combined = float(np.sqrt(radius_a_m ** 2 + radius_b_m ** 2))
+            conv_label = "RSS (sqrt(R_A^2 + R_B^2))"
+        else:
+            combined = float(radius_a_m + radius_b_m)
+            conv_label = "SUM_OF_RADII (R_A + R_B)"
+        return (
+            round(combined, 3),
+            hard_body_radius_source or f"SUPPLIED_OBJECT_RADII ({radius_a_m}m, {radius_b_m}m)",
+            False,
+            conv_label,
+        )
+
+    if hard_body_radius_m is not None and hard_body_radius_m > 0:
+        return (
+            round(float(hard_body_radius_m), 3),
+            hard_body_radius_source or "USER_SUPPLIED_COMBINED_HBR",
+            False,
+            "DIRECT_COMBINED_HBR",
+        )
+
+    if allow_assumed_hbr:
+        return (
+            config.DEFAULT_HARD_BODY_RADIUS_M,
+            f"ASSUMED_DEFAULT_{config.DEFAULT_HARD_BODY_RADIUS_M:.0f}M (5m + 5m reference; actual spacecraft dimensions unavailable in TLE)",
+            True,
+            "SUM_OF_RADII (Assumed Reference)",
+        )
+
+    return (
+        None,
+        "UNAVAILABLE (TLEs do not contain spacecraft dimensions)",
+        False,
+        None,
+    )
+
+
 def assess_conjunction_probability(
     r_a_km: np.ndarray,
     v_a_kmps: np.ndarray,
@@ -145,6 +198,10 @@ def assess_conjunction_probability(
     covariance_b: Optional[CovarianceInput] = None,
     hard_body_radius_m: Optional[float] = None,
     hard_body_radius_source: Optional[str] = None,
+    radius_a_m: Optional[float] = None,
+    radius_b_m: Optional[float] = None,
+    allow_assumed_hbr: bool = False,
+    hbr_convention: str = "SUM_OF_RADII",
     allow_assumed_sigma: bool = False,
     assumed_sigma_km: Optional[float] = None,
 ) -> ProbabilityAssessment:
@@ -154,6 +211,15 @@ def assess_conjunction_probability(
     """
     r_rel = np.asarray(r_a_km, dtype=np.float64) - np.asarray(r_b_km, dtype=np.float64)
     v_rel = np.asarray(v_a_kmps, dtype=np.float64) - np.asarray(v_b_kmps, dtype=np.float64)
+
+    hbr_m, hbr_src, hbr_assumed, hbr_conv = resolve_combined_hard_body_radius(
+        radius_a_m=radius_a_m,
+        radius_b_m=radius_b_m,
+        hard_body_radius_m=hard_body_radius_m,
+        hard_body_radius_source=hard_body_radius_source,
+        allow_assumed_hbr=allow_assumed_hbr,
+        hbr_convention=hbr_convention,
+    )
 
     # Case 1: Both 3x3 covariances supplied -> validate and compute real Pc
     if covariance_a is not None and covariance_b is not None:
@@ -169,17 +235,35 @@ def assess_conjunction_probability(
                 covariance_source=f"{covariance_a.source} / {covariance_b.source}",
                 uncertainty_model="None",
                 assumed_sigma_km=None,
-                combined_hard_body_radius_m=hard_body_radius_m,
-                hard_body_radius_source=hard_body_radius_source or "UNSPECIFIED",
+                combined_hard_body_radius_m=hbr_m,
+                hard_body_radius_source=hbr_src,
+                hard_body_radius_is_assumed=hbr_assumed,
+                hard_body_radius_convention=hbr_conv,
                 confidence_level="UNAVAILABLE — Covariance validation failed",
                 confidence_methodology="Covariance matrix must be 3x3, finite, symmetric, and positive-definite.",
                 limitations=reasons,
             )
 
-        hbr_m = hard_body_radius_m if hard_body_radius_m is not None else config.DEFAULT_HARD_BODY_RADIUS_M
-        hbr_src = hard_body_radius_source or (
-            "USER_SUPPLIED" if hard_body_radius_m is not None else "DEFAULT_REFERENCE_10M"
-        )
+        if hbr_m is None:
+            return ProbabilityAssessment(
+                collision_probability=None,
+                calculation_method="NOT_COMPUTED (combined hard-body radius unavailable)",
+                uncertainty_status="INCOMPLETE",
+                covariance_available=True,
+                covariance_source=f"{covariance_a.source} + {covariance_b.source}",
+                uncertainty_model="Validated 3x3 Position Covariance (TEME)",
+                assumed_sigma_km=None,
+                combined_hard_body_radius_m=None,
+                hard_body_radius_source=hbr_src,
+                hard_body_radius_is_assumed=False,
+                hard_body_radius_convention=None,
+                confidence_level="LOW — Missing combined hard-body radius",
+                confidence_methodology="Encounter-plane Pc requires either object radii or explicit opt-in to assumed HBR.",
+                limitations=[
+                    "Combined hard-body radius is unavailable and allow_assumed_hbr is False."
+                ],
+            )
+
         cov_comb = mat_a + mat_b
         pc, b_miss, err_pc = compute_b_plane_pc(r_rel, v_rel, cov_comb, hbr_m / 1000.0)
         if err_pc is not None:
@@ -193,6 +277,8 @@ def assess_conjunction_probability(
                 assumed_sigma_km=None,
                 combined_hard_body_radius_m=hbr_m,
                 hard_body_radius_source=hbr_src,
+                hard_body_radius_is_assumed=hbr_assumed,
+                hard_body_radius_convention=hbr_conv,
                 confidence_level="UNAVAILABLE — Encounter-plane geometry singular",
                 confidence_methodology="Requires non-zero relative velocity at TCA.",
                 b_plane_miss_distance_km=b_miss,
@@ -209,6 +295,8 @@ def assess_conjunction_probability(
             assumed_sigma_km=None,
             combined_hard_body_radius_m=hbr_m,
             hard_body_radius_source=hbr_src,
+            hard_body_radius_is_assumed=hbr_assumed,
+            hard_body_radius_convention=hbr_conv,
             confidence_level="MODERATE-HIGH — Derived from supplied 3x3 position covariances",
             confidence_methodology="Qualitative assessment based on presence of validated 3x3 covariance; assumes Gaussian linear encounter.",
             b_plane_miss_distance_km=round(b_miss, 4) if b_miss is not None else None,
@@ -220,11 +308,11 @@ def assess_conjunction_probability(
 
     # Case 2: Explicit opt-in parametric sensitivity mode
     if allow_assumed_sigma and assumed_sigma_km is not None and assumed_sigma_km > 0:
-        hbr_m = hard_body_radius_m if hard_body_radius_m is not None else config.DEFAULT_HARD_BODY_RADIUS_M
-        hbr_src = hard_body_radius_source or (
-            "USER_SUPPLIED" if hard_body_radius_m is not None else "DEFAULT_REFERENCE_10M"
-        )
-        # Per-object isotropic 1-sigma -> combined covariance = 2 * sigma^2 * I_3
+        if hbr_m is None:
+            # In explicit parametric mode, fall back to assumed reference HBR and mark it clearly as assumed
+            hbr_m, hbr_src, hbr_assumed, hbr_conv = resolve_combined_hard_body_radius(
+                allow_assumed_hbr=True, hbr_convention=hbr_convention
+            )
         cov_comb = 2.0 * (assumed_sigma_km ** 2) * np.eye(3, dtype=np.float64)
         pc, b_miss, err_pc = compute_b_plane_pc(r_rel, v_rel, cov_comb, hbr_m / 1000.0)
         return ProbabilityAssessment(
@@ -237,6 +325,8 @@ def assess_conjunction_probability(
             assumed_sigma_km=assumed_sigma_km,
             combined_hard_body_radius_m=hbr_m,
             hard_body_radius_source=hbr_src,
+            hard_body_radius_is_assumed=hbr_assumed,
+            hard_body_radius_convention=hbr_conv,
             confidence_level="LOW — Parametric sensitivity only; not derived from tracking covariance",
             confidence_methodology="Explicit user-requested parametric assumption; real TLE orbit errors are anisotropic (largest along-track) and time-dependent.",
             b_plane_miss_distance_km=round(b_miss, 4) if b_miss is not None else None,
@@ -256,8 +346,10 @@ def assess_conjunction_probability(
         covariance_source="UNAVAILABLE (TLE-only; CelesTrak GP/TLEs do not publish covariance matrices)",
         uncertainty_model="None (no covariance supplied and assumed sigma not substituted)",
         assumed_sigma_km=None,
-        combined_hard_body_radius_m=hard_body_radius_m,
-        hard_body_radius_source=hard_body_radius_source or "UNAVAILABLE (TLEs do not contain spacecraft dimensions)",
+        combined_hard_body_radius_m=hbr_m,
+        hard_body_radius_source=hbr_src,
+        hard_body_radius_is_assumed=hbr_assumed,
+        hard_body_radius_convention=hbr_conv,
         confidence_level="LOW — Geometric TLE screening only; Pc cannot be computed without covariance",
         confidence_methodology="Qualitative assessment: deterministic SGP4 closest-approach geometry only without state uncertainty.",
         b_plane_miss_distance_km=None,

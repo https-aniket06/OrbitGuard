@@ -4,7 +4,7 @@ import { Activity, ArrowUpRight, ChevronDown, Rocket, Zap } from "lucide-react";
 import Panel from "./Panel";
 import { CATALOG_GROUPS, STEP_OPTIONS } from "../constants";
 
-export default function ControlDeck({ controls, setControl, onRun, isLoading, progress, health }) {
+export default function ControlDeck({ controls, setControl, onRun, onCancel, isLoading, progress, health }) {
   const { group, thresholdKm, windowHours, stepSeconds, useSampleData, forceRefresh } = controls;
   const activeGroup = CATALOG_GROUPS.find((g) => g.value === group);
   const sampleUnavailable = health.status === "ok" && health.sample_data_available === false;
@@ -136,11 +136,19 @@ export default function ControlDeck({ controls, setControl, onRun, isLoading, pr
           <div className="pipeline-progress">
             <div>
               <span>{progress.label}</span>
-              <b>{Math.round(progress.value)}%</b>
+              <b>{progress.value != null ? `${Math.round(progress.value)}%` : "STAGE"}</b>
             </div>
             <div className="progress-track">
-              <motion.i animate={{ width: `${progress.value}%` }} transition={{ duration: 0.4 }} />
+              <motion.i
+                animate={{ width: `${progress.value != null ? progress.value : 35}%` }}
+                transition={{ duration: 0.25 }}
+              />
             </div>
+            {onCancel ? (
+              <button className="cancel-job-btn" onClick={onCancel}>
+                CANCEL JOB
+              </button>
+            ) : null}
           </div>
         ) : (
           <div className="ready-line">

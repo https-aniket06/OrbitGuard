@@ -24,166 +24,157 @@ function Defs() {
 }
 
 /* ------------------------------------------------------------------ *
- * 1. RADAR VIEW — the original design composition.
- *    The design hardcoded "ISS (ZARYA) / NORAD 25544 / CRITICAL / 02.84 KM"
- *    into the callouts; those now read from the top three real events.
+ * 1. RADAR VIEW — Real 2D TEME Equatorial-Plane (X-Y) Projection.
+ *    Plots Earth to scale (R_E = 6378.137 km), every SGP4-propagated
+ *    screened object at its real TEME (x, y) coordinates, and every
+ *    flagged conjunction event at its real TCA position.
  * ------------------------------------------------------------------ */
-function RadarView({ events, focus }) {
-  const [first, second, third] = events;
+const EARTH_RADIUS_KM = 6378.137;
+
+function RadarView({ events, objectPositions, focus, onSelect, mode }) {
+  const W = 900;
+  const H = 530;
+  const CX = 450;
+  const CY = 265;
+  const MAX_R_PX = 225;
+
+  const validPositions = (objectPositions ?? []).filter(
+    (p) => Array.isArray(p.position_km) && p.position_km.length >= 2 && Number.isFinite(p.position_km[0]),
+  );
+
+  const eventCoords = (events ?? []).flatMap((e) => {
+    const pts = [];
+    if (Array.isArray(e.position_a_km)) pts.push(e.position_a_km);
+    if (Array.isArray(e.position_b_km)) pts.push(e.position_b_km);
+    return pts;
+  });
+
+  const allRadiiKm = [
+    EARTH_RADIUS_KM + 1200,
+    ...validPositions.map((p) => Math.hypot(p.position_km[0], p.position_km[1])),
+    ...eventCoords.map((c) => Math.hypot(c[0], c[1])),
+  ];
+  const maxKm = Math.max(...allRadiiKm, EARTH_RADIUS_KM + 1200) * 1.08;
+  const scale = MAX_R_PX / maxKm;
+
+  const toX = (xKm) => CX + xKm * scale;
+  const toY = (yKm) => CY - yKm * scale; // +Y up in SVG
+  const earthPx = EARTH_RADIUS_KM * scale;
+
+  const ringAltitudesKm = maxKm > 20000 ? [2000, 10000, 20000, 35786] : [500, 1000, 2000];
+  const hasData = validPositions.length > 0 || (events ?? []).length > 0;
 
   return (
     <motion.svg
       className="projection-svg"
-      viewBox="0 0 900 530"
+      viewBox={`0 0 ${W} ${H}`}
       role="img"
-      aria-label="Orbital projection around Earth"
-      initial={{ opacity: 0, scale: 0.96 }}
+      aria-label="Real SGP4 TEME equatorial-plane orbital projection"
+      initial={{ opacity: 0, scale: 0.98 }}
       animate={{ opacity: 1, scale: 1 }}
-      transition={{ duration: 0.8 }}
-      style={{ transformOrigin: "center" }}
+      transition={{ duration: 0.5 }}
     >
       <Defs />
-      <linearGradient id="arc" x1="0" x2="1">
-        <stop stopColor="#df2847" stopOpacity="0" />
-        <stop offset=".5" stopColor="#ff5364" />
-        <stop offset="1" stopColor="#df2847" stopOpacity="0" />
-      </linearGradient>
 
-      <g className="projection-stars">
-        <circle cx="90" cy="100" r="1" />
-        <circle cx="735" cy="90" r="1.4" />
-        <circle cx="820" cy="350" r="1" />
-        <circle cx="160" cy="420" r="1.2" />
-        <circle cx="620" cy="450" r=".8" />
-      </g>
+      {/* TEME equatorial axes */}
+      <line className="view-grid-line" x1={CX - MAX_R_PX - 20} x2={CX + MAX_R_PX + 20} y1={CY} y2={CY} />
+      <line className="view-grid-line" x1={CX} x2={CX} y1={CY - MAX_R_PX - 15} y2={CY + MAX_R_PX + 15} />
+      <text className="view-axis-label" x={CX + MAX_R_PX + 8} y={CY - 6}>
+        +X TEME
+      </text>
+      <text className="view-axis-label" x={CX + 6} y={CY - MAX_R_PX - 4}>
+        +Y TEME
+      </text>
 
-      <motion.g
-        animate={{ strokeDashoffset: [0, -220] }}
-        transition={{ duration: 8, repeat: Infinity, ease: "linear" }}
-      >
-        <ellipse className="orbit-track orbit-track-one" cx="440" cy="268" rx="360" ry="145" strokeDasharray="8 12" />
-        <ellipse
-          className="orbit-track orbit-track-two"
-          cx="440"
-          cy="268"
-          rx="292"
-          ry="92"
-          transform="rotate(-26 440 268)"
-          strokeDasharray="4 10"
-        />
-        <ellipse
-          className="orbit-track orbit-track-three"
-          cx="440"
-          cy="268"
-          rx="405"
-          ry="190"
-          transform="rotate(19 440 268)"
-          strokeDasharray="3 14"
-        />
-      </motion.g>
+      {/* Altitude reference rings */}
+      {ringAltitudesKm
+        .filter((alt) => EARTH_RADIUS_KM + alt < maxKm)
+        .map((alt) => {
+          const rPx = (EARTH_RADIUS_KM + alt) * scale;
+          return (
+            <g key={alt}>
+              <circle className="orbit-track orbit-track-two" cx={CX} cy={CY} r={rPx} />
+              <text className="view-axis-label" x={CX + rPx * 0.707 + 4} y={CY - rPx * 0.707}>
+                {alt} KM
+              </text>
+            </g>
+          );
+        })}
 
-      <motion.g
-        animate={{ rotate: 360 }}
-        transition={{ duration: 40, repeat: Infinity, ease: "linear" }}
-        style={{ transformOrigin: "440px 268px" }}
-      >
-        <circle className="earth" cx="440" cy="268" r="103" fill="url(#earth)" />
-        <ellipse className="earth-line" cx="440" cy="268" rx="103" ry="30" />
-        <ellipse className="earth-line" cx="440" cy="268" rx="40" ry="103" />
-        <path
-          className="earth-contour"
-          d="M382 221c22 17 29 2 49 16s39 2 49 19 44 1 62 23M355 282c31-17 48 21 77 8s45 18 72 8 40 9 70-3"
-        />
-        <text x="440" y="259" textAnchor="middle" className="earth-label">
-          EARTH
-        </text>
-        <text x="440" y="276" textAnchor="middle" className="earth-label-sub">
-          LEO CONUS
-        </text>
-      </motion.g>
+      {/* Earth disk to scale */}
+      <circle className="earth" cx={CX} cy={CY} r={earthPx} fill="url(#earth)" />
+      <text x={CX} y={CY - 4} textAnchor="middle" className="earth-label">
+        EARTH
+      </text>
+      <text x={CX} y={CY + 13} textAnchor="middle" className="earth-label-sub">
+        TEME X-Y ({mode ?? "LIVE"})
+      </text>
 
-      <path className="trajectory-main" d="M102 350 C245 105 580 78 808 287" />
-      <path className="trajectory-secondary" d="M110 176 C330 455 620 460 817 153" />
-      <path className="trajectory-dashed" d="M166 428 C360 255 518 150 765 108" />
+      {/* Real SGP4-propagated screened objects */}
+      {validPositions.map((obj) => {
+        const x = toX(obj.position_km[0]);
+        const y = toY(obj.position_km[1]);
+        const zKm = obj.position_km[2] ?? 0;
+        const isInFocus = focus && (focus.norad_id_a === obj.norad_id || focus.norad_id_b === obj.norad_id);
+        return (
+          <g key={obj.norad_id} className={`projection-node ${isInFocus ? "cyan-node" : ""}`}>
+            <circle cx={x} cy={y} r={isInFocus ? 4.5 : 2.6} fill={isInFocus ? "#98d9d1" : "#74b49b"} opacity={0.85} />
+            <title>
+              {obj.name} (NORAD {obj.norad_id}) — Alt {fmt(obj.altitude_km, 1)} km | TEME X={fmt(obj.position_km[0], 1)}, Y=
+              {fmt(obj.position_km[1], 1)}, Z={fmt(zKm, 1)} km (out-of-plane Z not plotted)
+            </title>
+          </g>
+        );
+      })}
 
-      {first ? (
-        <motion.g
-          animate={{ x: [0, 80, 160, 80, 0], y: [0, 35, 0, -35, 0] }}
-          transition={{ duration: 18, repeat: Infinity, ease: "easeInOut" }}
-          className={`projection-node ${first.urgency === "Critical" ? "critical-node" : "amber-node"}`}
-          filter="url(#glow)"
-        >
-          <motion.circle
-            cx="242"
-            cy="195"
-            r="8"
-            animate={{ scale: [1, 1.18, 1] }}
-            transition={{ duration: 2, repeat: Infinity }}
-          />
-          <motion.circle
-            cx="242"
-            cy="195"
-            r="17"
-            animate={{ scale: [1, 1.4, 1], opacity: [0.8, 0.1, 0.8] }}
-            transition={{ duration: 2, repeat: Infinity }}
-          />
-        </motion.g>
-      ) : null}
+      {/* Real conjunction TCA markers */}
+      {(events ?? []).map((ev) => {
+        if (!Array.isArray(ev.position_a_km) || ev.position_a_km.length < 2) return null;
+        const x = toX(ev.position_a_km[0]);
+        const y = toY(ev.position_a_km[1]);
+        const zA = ev.position_a_km[2] ?? 0;
+        const zB = Array.isArray(ev.position_b_km) ? (ev.position_b_km[2] ?? 0) : null;
+        const isFocused = focus && focus.norad_id_a === ev.norad_id_a && focus.norad_id_b === ev.norad_id_b;
+        const nodeCls =
+          ev.urgency === "Critical" ? "critical-node" : ev.urgency === "High" ? "amber-node" : "cyan-node";
+        return (
+          <g
+            key={`${ev.norad_id_a}-${ev.norad_id_b}`}
+            className={`projection-node ${nodeCls}`}
+            style={{ cursor: "pointer" }}
+            onClick={() => onSelect?.(ev)}
+            filter={isFocused ? "url(#glow)" : undefined}
+          >
+            <circle cx={x} cy={y} r={isFocused ? 6.5 : 4.5} />
+            <circle cx={x} cy={y} r={isFocused ? 14 : 10} />
+            <title>
+              TCA: {ev.object_a} × {ev.object_b} — 3D Miss {fmt(ev.miss_distance_km, 3)} km @ {isoTime(ev.closest_approach_iso)}Z
+              {zB !== null ? ` | ΔZ=${fmt(Math.abs(zA - zB), 2)} km` : ""}
+            </title>
+          </g>
+        );
+      })}
 
-      {second ? (
-        <g className="projection-node amber-node">
-          <circle cx="676" cy="185" r="6" />
-          <circle cx="676" cy="185" r="14" />
-        </g>
-      ) : null}
-
-      {third ? (
-        <g className="projection-node cyan-node">
-          <circle cx="602" cy="390" r="5" />
-          <circle cx="602" cy="390" r="12" />
-        </g>
-      ) : null}
-
-      {first ? <path className="leader-line" d="M242 195 L108 126 H24" /> : null}
-      {second ? <path className="leader-line danger" d="M676 185 L764 126 H875" /> : null}
-      {third ? <path className="leader-line" d="M602 390 L706 438 H870" /> : null}
-
-      {first ? (
-        <g className="projection-callout" transform="translate(24 96)">
-          <text>{first.object_a}</text>
-          <tspan x="0" dy="18">
-            NORAD {first.norad_id_a}
+      {/* Real data callout for focused conjunction */}
+      {focus && Array.isArray(focus.position_a_km) ? (
+        <g className="projection-callout" transform="translate(22 38)">
+          <text>{focus.object_a} × {focus.object_b}</text>
+          <tspan x="0" dy="16">
+            NORAD {focus.norad_id_a} / {focus.norad_id_b} · {focus.urgency.toUpperCase()}
           </tspan>
-          <tspan x="0" dy="17" className={first.urgency === "Critical" ? "callout-danger" : ""}>
-            {first.urgency.toUpperCase()} / {fmt(first.miss_distance_km)} KM
+          <tspan x="0" dy="16" className={focus.urgency === "Critical" ? "callout-danger" : ""}>
+            3D MISS {fmt(focus.miss_distance_km, 3)} KM · REL {fmt(focus.relative_velocity_kmps, 2)} KM/S
+          </tspan>
+          <tspan x="0" dy="16">
+            TCA {isoTime(focus.closest_approach_iso)}Z · Z_A={fmt(focus.position_a_km[2] ?? 0, 1)} km
+            {Array.isArray(focus.position_b_km) ? ` · ΔZ=${fmt(Math.abs((focus.position_a_km[2] ?? 0) - (focus.position_b_km[2] ?? 0)), 1)} km` : ""}
           </tspan>
         </g>
       ) : null}
 
-      {first ? (
-        <g className="projection-callout" transform="translate(764 98)">
-          <text>{first.object_b}</text>
-          <tspan x="0" dy="18">
-            NORAD {first.norad_id_b}
-          </tspan>
-          <tspan x="0" dy="17" className="callout-danger">
-            TCA {isoTime(first.closest_approach_iso)}
-          </tspan>
-        </g>
-      ) : null}
-
-      {focus ? (
-        <g className="projection-callout" transform="translate(708 430)">
-          <text>{focus.object_a}</text>
-          <tspan x="0" dy="18">
-            REL VEL {fmt(focus.relative_velocity_kmps)} KM/S / RISK {riskInt(focus.risk_score)}
-          </tspan>
-        </g>
-      ) : null}
-
-      {!events.length ? (
-        <text x="450" y="452" textAnchor="middle" className="view-empty">
-          NO CONJUNCTIONS IN CURRENT SCREENING SET
+      {!hasData ? (
+        <text x={CX} y={H - 28} textAnchor="middle" className="view-empty">
+          AWAITING SCREENING RUN — NO PROPAGATED POSITIONS
         </text>
       ) : null}
     </motion.svg>
@@ -364,12 +355,17 @@ function AltitudeProfile({ events, thresholdKm, focus, onSelect }) {
 export default function Projection({
   view,
   events,
+  objectPositions,
   selected,
   onSelect,
   objectsTracked,
   windowHours,
   thresholdKm,
   generatedAt,
+  mode,
+  simOffsetHours = 0,
+  onSimOffsetChange,
+  canScrubTime = false,
 }) {
   const focus = selected ?? events[0] ?? null;
 
@@ -380,12 +376,25 @@ export default function Projection({
           <i className="signal-dot" /> ORBITAL PROJECTION / {view.toUpperCase()}
         </span>
         <span>
-          REF FRAME: TEME <b>●</b> {events.length ? "DATA LIVE" : "AWAITING RUN"}
+          REF FRAME: TEME <b>●</b>{" "}
+          {objectPositions?.length || events.length ? `${mode ?? "LIVE"} T+${fmt(simOffsetHours, 1)}H` : "AWAITING RUN"}
         </span>
       </div>
 
       {view === "Radar View" ? (
-        <RadarView events={events} focus={focus} />
+        <>
+          <RadarView
+            events={events}
+            objectPositions={objectPositions}
+            focus={focus}
+            onSelect={onSelect}
+            mode={mode}
+          />
+          <div className="radar-disclaimer">
+            2D TEME projection: vertical separation (Z-axis) is not displayed. Visual proximity does not necessarily
+            indicate a physical conjunction.
+          </div>
+        </>
       ) : view === "Risk Matrix" ? (
         <RiskMatrix
           events={events}
@@ -397,6 +406,22 @@ export default function Projection({
       ) : (
         <AltitudeProfile events={events} thresholdKm={thresholdKm} focus={focus} onSelect={onSelect} />
       )}
+
+      {view === "Radar View" && canScrubTime ? (
+        <div className="radar-time-scrub">
+          <label>
+            FORECAST EPOCH OFFSET: <b>T+{fmt(simOffsetHours, 1)} H</b>
+            <input
+              type="range"
+              min="0"
+              max={windowHours}
+              step="1"
+              value={simOffsetHours}
+              onChange={(e) => onSimOffsetChange?.(Number(e.target.value))}
+            />
+          </label>
+        </div>
+      ) : null}
 
       <div className="projection-footer">
         <span>

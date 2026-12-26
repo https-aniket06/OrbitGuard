@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { AlertTriangle, Download, History, Radio, Satellite } from "lucide-react";
+import { AlertTriangle, Download, FileSpreadsheet, FileText, History, Radio, Satellite } from "lucide-react";
 
-import { getHealth, runConjunctionPipeline } from "./api";
+import {
+  cancelScreeningJob,
+  getHealth,
+  getOrbitPositions,
+  getScreeningJob,
+  startScreeningJob,
+} from "./api";
+import { exportCsvReport, exportPdfReport } from "./exportUtils";
 import {
   CATALOG_GROUPS,
   PROJECTION_VIEWS,
@@ -111,16 +118,33 @@ export default function App() {
   /* ---------------- screening results ---------------- */
   const [result, setResult] = useState(null); // full ConjunctionResponse
   const [isLoading, setIsLoading] = useState(false);
-  const [progress, setProgress] = useState({ value: 0, label: "IDLE" });
+  const [progress, setProgress] = useState({ value: null, label: "IDLE" });
+  const activeJobIdRef = useRef(null);
   const [selected, setSelected] = useState(null);
   const [filter, setFilter] = useState("All");
   const [query, setQuery] = useState("");
   const [projectionView, setProjectionView] = useState(PROJECTION_VIEWS[0]);
   const [activeView, setActiveView] = useState("screening"); // "screening" | "history"
+  const [simOffsetHours, setSimOffsetHours] = useState(0);
+  const [livePositions, setLivePositions] = useState(null);
 
   const events = result?.events ?? [];
   const hasRun = result !== null;
   const effectiveMode = result?.provenance?.mode ?? (controls.useSampleData ? "SAMPLE" : "LIVE");
+
+  const handleSimOffsetChange = useCallback(
+    async (hours) => {
+      setSimOffsetHours(hours);
+      if (!result?.run_id) return;
+      try {
+        const pos = await getOrbitPositions({ runId: result.run_id, tOffsetHours: hours });
+        setLivePositions(pos);
+      } catch (err) {
+        pushToast({ tone: "error", title: "ORBIT PROPAGATION FAILED", message: err.message });
+      }
+    },
+    [result?.run_id, pushToast],
+  );
 
   const handleLoadHistoricalRun = useCallback((detail) => {
     setResult({
@@ -139,29 +163,55 @@ export default function App() {
     setActiveView("screening");
   }, []);
 
+  const cancelPipeline = useCallback(async () => {
+    const jid = activeJobIdRef.current;
+    if (!jid) return;
+    try {
+      await cancelScreeningJob(jid);
+      setProgress({ value: null, label: "CANCELLED" });
+      pushToast({ tone: "warn", title: "SCREENING CANCELLED", message: "Backend screening job cancelled." });
+    } catch {
+      // Ignore cancel error if already finished
+    }
+  }, [pushToast]);
+
   const runPipeline = useCallback(async () => {
     setIsLoading(true);
     setSelected(null);
-    setProgress({ value: 8, label: "FETCHING TLE CATALOG" });
-
-    // The backend does the whole run in one synchronous POST, so there is no
-    // real progress stream to subscribe to. This is an indicative ramp that
-    // mirrors the pipeline's actual stages; it never reaches 100% until the
-    // response lands, so it can't imply completion that hasn't happened.
-    const stages = [
-      { at: 900, value: 32, label: "PROPAGATING SGP4 ORBITS" },
-      { at: 2200, value: 58, label: "SCREENING OBJECT PAIRS" },
-      { at: 4200, value: 78, label: "SCORING CONJUNCTIONS" },
-      { at: 8000, value: 90, label: "FINALISING" },
-    ];
-    const timers = stages.map((stage) =>
-      setTimeout(() => setProgress({ value: stage.value, label: stage.label }), stage.at),
-    );
+    setProgress({ value: null, label: "STARTING JOB" });
 
     try {
-      const data = await runConjunctionPipeline(controls);
+      const job = await startScreeningJob(controls);
+      activeJobIdRef.current = job.job_id;
+
+      let current = job;
+      while (current.status === "QUEUED" || current.status === "RUNNING") {
+        const countLabel =
+          current.completed_items != null && current.total_items
+            ? ` (${current.completed_items}/${current.total_items})`
+            : "";
+        setProgress({
+          value: current.progress_percent ?? null,
+          label: `${current.stage.replace(/_/g, " ")}${countLabel}`,
+        });
+        await new Promise((r) => setTimeout(r, 250));
+        current = await getScreeningJob(job.job_id);
+      }
+
+      if (current.status === "CANCELLED") {
+        setProgress({ value: null, label: "CANCELLED" });
+        return;
+      }
+
+      if (current.status === "FAILED" || !current.result) {
+        throw new Error(current.error || "Screening job failed on backend.");
+      }
+
+      const data = current.result;
       setProgress({ value: 100, label: "COMPLETE" });
       setResult(data);
+      setSimOffsetHours(0);
+      setLivePositions(data.object_positions ?? null);
       setFilter("All");
 
       const groupLabel =
@@ -184,9 +234,9 @@ export default function App() {
       }
     } catch (error) {
       pushToast({ tone: "error", title: "SCREENING FAILED", message: error.message, ttl: 14000 });
-      setProgress({ value: 0, label: "FAILED" });
+      setProgress({ value: null, label: "FAILED" });
     } finally {
-      timers.forEach(clearTimeout);
+      activeJobIdRef.current = null;
       setIsLoading(false);
     }
   }, [controls, pushToast]);
@@ -227,6 +277,26 @@ export default function App() {
     a.click();
     URL.revokeObjectURL(url);
     pushToast({ tone: "success", title: "REPORT EXPORTED", message: `${result.events.length} events written to JSON.` });
+  }, [result, pushToast]);
+
+  const exportCsv = useCallback(() => {
+    if (!result) {
+      pushToast({ tone: "info", title: "NOTHING TO EXPORT", message: "Run the screening pipeline first." });
+      return;
+    }
+    exportCsvReport(result);
+    pushToast({ tone: "success", title: "CSV EXPORTED", message: `${result.events.length} events written to CSV.` });
+  }, [result, pushToast]);
+
+  const exportPdf = useCallback(() => {
+    if (!result) {
+      pushToast({ tone: "info", title: "NOTHING TO EXPORT", message: "Run the screening pipeline first." });
+      return;
+    }
+    const opened = exportPdfReport(result);
+    if (!opened) {
+      pushToast({ tone: "warn", title: "POPUP BLOCKED", message: "Allow popups to open the printable PDF report." });
+    }
   }, [result, pushToast]);
 
   return (
@@ -291,6 +361,12 @@ export default function App() {
               <button onClick={exportReport} aria-label="Export screening report" title="Export screening report as JSON">
                 <Download size={15} />
               </button>
+              <button onClick={exportCsv} aria-label="Export CSV report" title="Export screening report as CSV">
+                <FileSpreadsheet size={15} />
+              </button>
+              <button onClick={exportPdf} aria-label="Export PDF report" title="Print / Export screening report as PDF">
+                <FileText size={15} />
+              </button>
             </div>
           </div>
 
@@ -353,12 +429,17 @@ export default function App() {
                     <Projection
                       view={projectionView}
                       events={events}
+                      objectPositions={livePositions ?? result?.object_positions ?? []}
                       selected={selected}
                       onSelect={setSelected}
                       objectsTracked={result?.objects_tracked ?? 0}
                       windowHours={result?.window_hours ?? controls.windowHours}
                       thresholdKm={result?.threshold_km ?? controls.thresholdKm}
                       generatedAt={result?.generated_at_iso ?? null}
+                      mode={effectiveMode}
+                      simOffsetHours={simOffsetHours}
+                      onSimOffsetChange={handleSimOffsetChange}
+                      canScrubTime={Boolean(result?.run_id)}
                     />
                   </motion.div>
                 </AnimatePresence>
@@ -391,6 +472,7 @@ export default function App() {
           controls={controls}
           setControl={setControl}
           onRun={runPipeline}
+          onCancel={cancelPipeline}
           isLoading={isLoading}
           progress={progress}
           health={health}

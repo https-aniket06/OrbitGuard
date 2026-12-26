@@ -15,18 +15,24 @@ or simply:
 
 from __future__ import annotations
 
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, List
+from typing import Callable, Dict, List, Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import config, history
+from . import config, dimensions, history
+from .cdm_parser import CDMParseError, parse_and_evaluate_cdm
 from .conjunction import find_conjunctions
+from .dimensions import SpacecraftDimension
 from .maneuver import analyze_avoidance_maneuvers
 from .models import (
+    CDMEvaluationRequest,
+    CDMEvaluationResponse,
     ConjunctionEvent,
     ConjunctionRequest,
     ConjunctionResponse,
@@ -40,10 +46,12 @@ from .models import (
     PairEvolutionResponse,
     ProbabilityAssessment,
     ProbabilityEvaluationRequest,
+    ScreenedObjectPosition,
+    ScreeningJobStatus,
     TLERecord,
 )
 from .probability import assess_conjunction_probability
-from .propagator import PropagatedObject, propagate_all
+from .propagator import PropagatedObject, propagate_all, propagate_at_offset, propagate_object
 from .risk_scoring import score_all
 from .tle_fetcher import (
     TLEFetchError,
@@ -133,37 +141,148 @@ def _enrich_events(
         if obj_a is not None and obj_b is not None:
             t_target_s = event.time_to_closest_approach_hours * 3600.0
             idx = int(np.argmin(np.abs(obj_a.t_offsets - t_target_s)))
+            radii_map = req.object_radii_m or {}
+            dim_a = dimensions.lookup_object_radius(event.norad_id_a, overrides=radii_map)
+            dim_b = dimensions.lookup_object_radius(event.norad_id_b, overrides=radii_map)
+            hbr_src_note = (
+                f"{dim_a.source} + {dim_b.source}"
+                if dim_a is not None and dim_b is not None
+                else None
+            )
             event.probability = assess_conjunction_probability(
                 r_a_km=obj_a.positions_km[idx],
                 v_a_kmps=obj_a.velocities_kmps[idx],
                 r_b_km=obj_b.positions_km[idx],
                 v_b_kmps=obj_b.velocities_kmps[idx],
                 hard_body_radius_m=req.hard_body_radius_m,
+                hard_body_radius_source=hbr_src_note,
+                radius_a_m=dim_a.radius_m if dim_a else None,
+                radius_b_m=dim_b.radius_m if dim_b else None,
+                allow_assumed_hbr=req.allow_assumed_hbr,
+                hbr_convention=req.hbr_convention,
                 allow_assumed_sigma=req.allow_assumed_sigma,
                 assumed_sigma_km=req.assumed_sigma_km,
             )
+
+        trend, prior_cnt = history.classify_event_against_history(
+            event.norad_id_a, event.norad_id_b, event.miss_distance_km
+        )
+        event.trend_status = trend
+        event.prior_assessments_count = prior_cnt
     return events
 
 
-@app.post("/api/conjunctions/run", response_model=ConjunctionResponse)
-def run_conjunction_pipeline(req: ConjunctionRequest) -> ConjunctionResponse:
-    try:
-        records, provenance = get_tles_with_provenance(
-            group=req.group,
-            use_sample_data=req.use_sample_data,
-            force_refresh=req.force_refresh,
-        )
-    except TLEFetchError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+# In-memory background job registry (non-persistent across backend restarts;
+# completed screening results are persisted separately in SQLite via history.py).
+JOB_TTL_SECONDS = 3600.0
+MAX_RETAINED_JOBS = 100
+_JOBS_LOCK = threading.Lock()
+_JOBS: Dict[str, ScreeningJobStatus] = {}
+_JOB_CANCEL_FLAGS: Dict[str, threading.Event] = {}
+_JOB_FINISHED_AT: Dict[str, float] = {}
 
+
+def _cleanup_expired_jobs_locked(now_mono: Optional[float] = None) -> int:
+    """
+    Evict expired terminal jobs (and excess oldest terminal jobs beyond
+    MAX_RETAINED_JOBS) while holding _JOBS_LOCK. Never evicts QUEUED or RUNNING jobs.
+    """
+    now = now_mono if now_mono is not None else time.monotonic()
+    removed = 0
+    expired = [
+        jid
+        for jid, fin in _JOB_FINISHED_AT.items()
+        if (now - fin) >= JOB_TTL_SECONDS
+        and jid in _JOBS
+        and _JOBS[jid].status in ("COMPLETED", "FAILED", "CANCELLED")
+    ]
+    for jid in expired:
+        _JOBS.pop(jid, None)
+        _JOB_CANCEL_FLAGS.pop(jid, None)
+        _JOB_FINISHED_AT.pop(jid, None)
+        removed += 1
+
+    if len(_JOBS) > MAX_RETAINED_JOBS:
+        terminal_sorted = sorted(
+            (
+                (fin, jid)
+                for jid, fin in _JOB_FINISHED_AT.items()
+                if jid in _JOBS and _JOBS[jid].status in ("COMPLETED", "FAILED", "CANCELLED")
+            ),
+            key=lambda item: item[0],
+        )
+        for _, jid in terminal_sorted:
+            if len(_JOBS) <= MAX_RETAINED_JOBS:
+                break
+            _JOBS.pop(jid, None)
+            _JOB_CANCEL_FLAGS.pop(jid, None)
+            _JOB_FINISHED_AT.pop(jid, None)
+            removed += 1
+    return removed
+
+_VALID_JOB_TRANSITIONS: Dict[str, set[str]] = {
+    "QUEUED": {"RUNNING", "CANCELLED"},
+    "RUNNING": {"COMPLETED", "FAILED", "CANCELLED"},
+    "COMPLETED": set(),
+    "FAILED": set(),
+    "CANCELLED": set(),
+}
+
+
+def _transition_job_locked(
+    job_id: str,
+    new_status: str,
+    *,
+    stage: Optional[str] = None,
+    completed_items: Optional[int] = None,
+    total_items: Optional[int] = None,
+    progress_percent: Optional[float] = None,
+    error: Optional[str] = None,
+    result: Optional[ConjunctionResponse] = None,
+) -> bool:
+    """Validate and apply a job lifecycle transition while holding _JOBS_LOCK."""
+    job = _JOBS.get(job_id)
+    if job is None:
+        return False
+    if new_status != job.status and new_status not in _VALID_JOB_TRANSITIONS.get(job.status, set()):
+        return False
+    job.status = new_status
+    if stage is not None:
+        job.stage = stage
+    if completed_items is not None:
+        job.completed_items = completed_items
+    if total_items is not None:
+        job.total_items = total_items
+    if progress_percent is not None:
+        job.progress_percent = progress_percent
+    if error is not None:
+        job.error = error
+    if result is not None:
+        job.result = result
+    if new_status in ("COMPLETED", "FAILED", "CANCELLED"):
+        _JOB_FINISHED_AT[job_id] = time.monotonic()
+    return True
+
+
+def _execute_screening_pipeline(
+    req: ConjunctionRequest,
+    on_progress: Optional[Callable[[str, Optional[int], Optional[int]], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> ConjunctionResponse:
+    if on_progress:
+        on_progress("FETCHING_TLES", None, None)
+
+    records, provenance = get_tles_with_provenance(
+        group=req.group,
+        use_sample_data=req.use_sample_data,
+        force_refresh=req.force_refresh,
+    )
     if not records:
-        raise HTTPException(status_code=502, detail="No TLE records available to screen.")
+        raise TLEFetchError("No TLE records available to screen.")
 
     records = records[: config.MAX_OBJECTS_PER_RUN]
-
     start = datetime.now(timezone.utc)
 
-    # Compute catalog-level TLE freshness stats
     ages = []
     stale_count = 0
     for rec in records:
@@ -180,12 +299,19 @@ def run_conjunction_pipeline(req: ConjunctionRequest) -> ConjunctionResponse:
             f"{stale_count} of {len(records)} TLEs exceed the {config.STALE_TLE_THRESHOLD_HOURS:.0f}h freshness threshold."
         )
 
-    propagated = propagate_all(
-        records,
-        start=start,
-        window_hours=req.window_hours,
-        step_seconds=req.step_seconds,
-    )
+    total_recs = len(records)
+    propagated: Dict[str, PropagatedObject] = {}
+    for idx, rec in enumerate(records, start=1):
+        if cancel_event and cancel_event.is_set():
+            raise RuntimeError("Screening job cancelled by user.")
+        try:
+            propagated[rec.norad_id] = propagate_object(
+                rec, start, req.window_hours, req.step_seconds
+            )
+        except Exception:
+            pass
+        if on_progress:
+            on_progress("PROPAGATING_SGP4", idx, total_recs)
 
     run_id = str(uuid.uuid4())
 
@@ -204,7 +330,19 @@ def run_conjunction_pipeline(req: ConjunctionRequest) -> ConjunctionResponse:
         history.save_screening_run(resp, records)
         return resp
 
-    raw_events = find_conjunctions(propagated, threshold_km=req.threshold_km)
+    if on_progress:
+        on_progress("SCREENING_AND_REFINING", None, None)
+
+    raw_events = find_conjunctions(
+        propagated,
+        threshold_km=req.threshold_km,
+        propagation_start=start,
+        cancel_event=cancel_event,
+    )
+
+    if on_progress:
+        on_progress("RISK_AND_PROVENANCE", None, None)
+
     scored_events = score_all(raw_events, threshold_km=req.threshold_km, propagation_start=start)
     _enrich_events(
         scored_events,
@@ -216,8 +354,37 @@ def run_conjunction_pipeline(req: ConjunctionRequest) -> ConjunctionResponse:
         retrieved_at_iso=provenance.retrieved_at_iso,
     )
 
+    dup_run_id = history.find_recent_duplicate_run(
+        group=req.group,
+        mode=provenance.mode,
+        data_source=provenance.data_source,
+        window_hours=req.window_hours,
+        threshold_km=req.threshold_km,
+        step_seconds=req.step_seconds,
+        objects_tracked=len(propagated),
+        event_count=len(scored_events),
+        reference_time=start,
+    )
+
+    object_positions: List[ScreenedObjectPosition] = []
+    for nid, obj in propagated.items():
+        pos = obj.positions_km[0]
+        if not np.any(np.isnan(pos)):
+            alt_km = float(np.linalg.norm(pos) - config.EARTH_RADIUS_KM)
+            object_positions.append(
+                ScreenedObjectPosition(
+                    norad_id=nid,
+                    name=obj.record.name,
+                    position_km=[round(float(x), 3) for x in pos],
+                    altitude_km=round(alt_km, 2),
+                )
+            )
+
+    if on_progress:
+        on_progress("PERSISTING", None, None)
+
     resp = ConjunctionResponse(
-        run_id=run_id,
+        run_id=dup_run_id or run_id,
         generated_at_iso=start.isoformat(),
         group=req.group,
         objects_tracked=len(propagated),
@@ -226,9 +393,126 @@ def run_conjunction_pipeline(req: ConjunctionRequest) -> ConjunctionResponse:
         step_seconds=req.step_seconds,
         provenance=provenance,
         events=scored_events,
+        object_positions=object_positions,
+        positions_timestamp_iso=start.isoformat(),
     )
-    history.save_screening_run(resp, records)
+    if dup_run_id is None:
+        history.save_screening_run(resp, records)
     return resp
+
+
+@app.post("/api/conjunctions/run", response_model=ConjunctionResponse)
+def run_conjunction_pipeline(req: ConjunctionRequest) -> ConjunctionResponse:
+    try:
+        return _execute_screening_pipeline(req)
+    except TLEFetchError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+def _run_job_thread(job_id: str, req: ConjunctionRequest, cancel_ev: threading.Event) -> None:
+    with _JOBS_LOCK:
+        if cancel_ev.is_set() or not _transition_job_locked(job_id, "RUNNING", stage="FETCHING_TLES"):
+            _transition_job_locked(job_id, "CANCELLED", stage="CANCELLED")
+            return
+
+    def on_progress(stage: str, done: Optional[int], total: Optional[int]) -> None:
+        pct = round((done / total) * 100.0, 1) if done is not None and total else None
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+            if job and job.status == "RUNNING":
+                job.stage = stage
+                job.completed_items = done
+                job.total_items = total
+                job.progress_percent = pct
+
+    try:
+        result = _execute_screening_pipeline(req, on_progress=on_progress, cancel_event=cancel_ev)
+        with _JOBS_LOCK:
+            if cancel_ev.is_set():
+                _transition_job_locked(job_id, "CANCELLED", stage="CANCELLED")
+            else:
+                _transition_job_locked(
+                    job_id,
+                    "COMPLETED",
+                    stage="COMPLETE",
+                    progress_percent=100.0,
+                    result=result,
+                )
+    except Exception as exc:
+        with _JOBS_LOCK:
+            if cancel_ev.is_set():
+                _transition_job_locked(job_id, "CANCELLED", stage="CANCELLED", error=str(exc))
+            else:
+                _transition_job_locked(job_id, "FAILED", stage="FAILED", error=str(exc))
+
+
+@app.post("/api/conjunctions/jobs", response_model=ScreeningJobStatus)
+def start_screening_job(req: ConjunctionRequest) -> ScreeningJobStatus:
+    job_id = str(uuid.uuid4())
+    cancel_ev = threading.Event()
+    status = ScreeningJobStatus(
+        job_id=job_id,
+        status="QUEUED",
+        stage="QUEUED",
+    )
+    with _JOBS_LOCK:
+        _cleanup_expired_jobs_locked()
+        _JOBS[job_id] = status
+        _JOB_CANCEL_FLAGS[job_id] = cancel_ev
+        snapshot = status.model_copy(deep=True)
+    t = threading.Thread(target=_run_job_thread, args=(job_id, req, cancel_ev), daemon=True)
+    t.start()
+    return snapshot
+
+
+@app.get("/api/conjunctions/jobs/{job_id}", response_model=ScreeningJobStatus)
+def get_screening_job(job_id: str) -> ScreeningJobStatus:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job.model_copy(deep=True)
+
+
+@app.delete("/api/conjunctions/jobs/{job_id}", response_model=ScreeningJobStatus)
+def cancel_screening_job(job_id: str) -> ScreeningJobStatus:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        ev = _JOB_CANCEL_FLAGS.get(job_id)
+        if ev:
+            ev.set()
+        if job.status in ("QUEUED", "RUNNING"):
+            _transition_job_locked(job_id, "CANCELLED", stage="CANCELLED")
+        return job.model_copy(deep=True)
+
+
+@app.get("/api/orbits/positions", response_model=List[ScreenedObjectPosition])
+def get_orbit_positions(run_id: str, t_offset_hours: float = 0.0) -> List[ScreenedObjectPosition]:
+    """Propagate archived TLEs from `run_id` to `t_offset_hours` using SGP4."""
+    detail = history.get_run_detail(run_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Historical run '{run_id}' not found.")
+    tles = history.get_run_tles(run_id)
+    start = datetime.fromisoformat(detail.summary.generated_at_iso)
+    t_offset_s = float(t_offset_hours) * 3600.0
+    out: List[ScreenedObjectPosition] = []
+    for rec in tles:
+        res = propagate_at_offset(rec, start, t_offset_s)
+        if res is None:
+            continue
+        pos, _ = res
+        alt_km = float(np.linalg.norm(pos) - config.EARTH_RADIUS_KM)
+        out.append(
+            ScreenedObjectPosition(
+                norad_id=rec.norad_id,
+                name=rec.name,
+                position_km=[round(float(x), 3) for x in pos],
+                altitude_km=round(alt_km, 2),
+            )
+        )
+    return out
 
 
 @app.post("/api/probability/evaluate", response_model=ProbabilityAssessment)
@@ -242,9 +526,42 @@ def evaluate_probability(req: ProbabilityEvaluationRequest) -> ProbabilityAssess
         covariance_b=req.covariance_b,
         hard_body_radius_m=req.hard_body_radius_m,
         hard_body_radius_source=req.hard_body_radius_source,
+        radius_a_m=req.radius_a_m,
+        radius_b_m=req.radius_b_m,
+        allow_assumed_hbr=req.allow_assumed_hbr,
+        hbr_convention=req.hbr_convention,
         allow_assumed_sigma=req.allow_assumed_sigma,
         assumed_sigma_km=req.assumed_sigma_km,
     )
+
+
+@app.get("/api/dimensions", response_model=List[SpacecraftDimension])
+def list_spacecraft_dimensions() -> List[SpacecraftDimension]:
+    return dimensions.list_dimensions()
+
+
+@app.post("/api/dimensions", response_model=SpacecraftDimension)
+def register_spacecraft_dimension(dim: SpacecraftDimension) -> SpacecraftDimension:
+    return dimensions.save_operator_dimension(
+        norad_id=dim.norad_id,
+        radius_m=dim.radius_m,
+        source=dim.source,
+        is_verified=dim.is_verified,
+        notes=dim.notes,
+    )
+
+
+@app.post("/api/cdm/evaluate", response_model=CDMEvaluationResponse)
+def evaluate_cdm(req: CDMEvaluationRequest) -> CDMEvaluationResponse:
+    try:
+        res = parse_and_evaluate_cdm(
+            content=req.cdm_content,
+            hard_body_radius_m=req.hard_body_radius_m,
+            allow_assumed_hbr=req.allow_assumed_hbr,
+        )
+    except CDMParseError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return CDMEvaluationResponse(**res)
 
 
 @app.post("/api/maneuvers/analyze", response_model=ManeuverAnalysisResponse)

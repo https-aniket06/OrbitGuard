@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { Activity, AlertTriangle, ArrowDownRight, Compass, Database, GitCompare, ShieldAlert, X } from "lucide-react";
 
-import { analyzeManeuvers, comparePairAssessments } from "../api";
+import { evaluateCdm, analyzeManeuvers, comparePairAssessments } from "../api";
 import { fmt, isoStamp, isoTime, riskInt, sev } from "../constants";
 
 /**
@@ -60,7 +60,7 @@ export default function FlightDrawer({ event, thresholdKm, runId, runContext, on
     };
   }, [event, onClose]);
 
-  const handleAnalyzeManeuvers = async () => {
+  const handleAnalyzeManeuvers = async (constraints = null) => {
     if (!event) return;
     setManeuverLoading(true);
     setManeuverError(null);
@@ -75,6 +75,7 @@ export default function FlightDrawer({ event, thresholdKm, runId, runContext, on
         windowHours: runContext?.windowHours ?? event.provenance?.forecast_horizon_hours ?? 72,
         stepSeconds: runContext?.stepSeconds ?? 60,
         thresholdKm,
+        constraints,
       });
       setManeuverResult(res);
       pushToast?.({
@@ -195,7 +196,9 @@ export default function FlightDrawer({ event, thresholdKm, runId, runContext, on
 
             <ProbabilitySection prob={prob} />
 
-            <ProvenanceSection prov={prov} />
+            <CdmInputSection pushToast={pushToast} />
+
+            <ProvenanceSection prov={prov} event={event} />
 
             <ManeuverSection
               event={event}
@@ -326,9 +329,12 @@ function ProbabilitySection({ prob }) {
             </div>
             <div>
               <small>HARD-BODY RADIUS</small>
-              <b>
-                {prob.combined_hard_body_radius_m != null ? `${prob.combined_hard_body_radius_m} m` : "Unavailable"} (
-                {prob.hard_body_radius_source})
+              <b className={prob.hard_body_radius_is_assumed ? "amber-text" : ""}>
+                {prob.combined_hard_body_radius_m != null
+                  ? `${prob.combined_hard_body_radius_m} m [${prob.hard_body_radius_is_assumed ? "ASSUMED" : "SUPPLIED"}]`
+                  : "Unavailable"}{" "}
+                ({prob.hard_body_radius_source}
+                {prob.hard_body_radius_convention ? ` · ${prob.hard_body_radius_convention}` : ""})
               </b>
             </div>
             <div>
@@ -351,7 +357,136 @@ function ProbabilitySection({ prob }) {
   );
 }
 
-function ProvenanceSection({ prov }) {
+function CdmInputSection({ pushToast }) {
+  const [open, setOpen] = useState(false);
+  const [cdmText, setCdmText] = useState("");
+  const [hbrMeters, setHbrMeters] = useState("");
+  const [allowAssumedHbr, setAllowAssumedHbr] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [result, setResult] = useState(null);
+
+  const handleFile = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => setCdmText(String(reader.result || ""));
+    reader.readAsText(file);
+  };
+
+  const handleEvaluate = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await evaluateCdm({
+        cdmContent: cdmText,
+        hardBodyRadiusM: hbrMeters ? Number(hbrMeters) : null,
+        allowAssumedHbr,
+      });
+      setResult(res);
+      pushToast?.({
+        tone: res.probability?.collision_probability != null ? "success" : "warn",
+        title: "CDM EVALUATED",
+        message:
+          res.probability?.collision_probability != null
+            ? `Pc = ${res.probability.collision_probability.toExponential(3)} (${res.reference_frame})`
+            : "CDM parsed; Pc unavailable (missing covariance or HBR).",
+      });
+    } catch (err) {
+      setError(err.message);
+      setResult(null);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="drawer-section">
+      <div className="drawer-section-head">
+        <span>
+          <ShieldAlert size={13} /> CCSDS CDM COVARIANCE INPUT
+        </span>
+        <button className="history-action-btn secondary" onClick={() => setOpen((o) => !o)}>
+          {open ? "HIDE CDM" : "UPLOAD / PASTE CDM"}
+        </button>
+      </div>
+
+      {open ? (
+        <div className="cdm-panel">
+          <input type="file" accept=".cdm,.txt,.kvn,.xml" onChange={handleFile} className="cdm-file-input" />
+          <textarea
+            className="cdm-textarea"
+            rows={5}
+            placeholder="Paste CCSDS CDM (KVN or XML) with TCA, OBJECT1/OBJECT2 state vectors, and CR_R/CT_R/CT_T/CN_R/CN_T/CN_N covariance..."
+            value={cdmText}
+            onChange={(e) => setCdmText(e.target.value)}
+          />
+          <div className="cdm-options">
+            <input
+              type="number"
+              min="0.1"
+              step="0.5"
+              placeholder="Combined HBR (m) optional"
+              value={hbrMeters}
+              onChange={(e) => setHbrMeters(e.target.value)}
+            />
+            <label className="cdm-check">
+              <input
+                type="checkbox"
+                checked={allowAssumedHbr}
+                onChange={(e) => setAllowAssumedHbr(e.target.checked)}
+              />
+              Allow 10m assumed HBR if missing
+            </label>
+            <button className="history-action-btn" onClick={handleEvaluate} disabled={loading || !cdmText.trim()}>
+              {loading ? "EVALUATING..." : "VALIDATE & COMPUTE Pc"}
+            </button>
+          </div>
+          {error ? <p className="drawer-error">{error}</p> : null}
+          {result ? (
+            <div className="cdm-result">
+              <div className="drawer-kv-grid">
+                <div>
+                  <small>OBJECTS ({result.format})</small>
+                  <b>
+                    {result.object1_name} ({result.object1_id}) × {result.object2_name} ({result.object2_id})
+                  </b>
+                </div>
+                <div>
+                  <small>TCA / FRAME</small>
+                  <b>
+                    {result.tca_iso} ({result.reference_frame})
+                  </b>
+                </div>
+                <div>
+                  <small>CDM MISS / REL VEL</small>
+                  <b>
+                    {fmt(result.miss_distance_km, 3)} km · {fmt(result.relative_velocity_kmps, 3)} km/s
+                  </b>
+                </div>
+                <div>
+                  <small>COLLISION PROBABILITY (Pc)</small>
+                  <b className={result.probability?.collision_probability != null ? "cyan-text" : "amber-text"}>
+                    {result.probability?.collision_probability != null
+                      ? result.probability.collision_probability.toExponential(3)
+                      : "UNAVAILABLE"}
+                  </b>
+                </div>
+              </div>
+              <small className="maneuver-method">{result.parser_note}</small>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <p className="drawer-muted">
+          Upload or paste a CCSDS CDM (KVN or XML) to compute 2D B-plane Pc from real RTN covariances.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function ProvenanceSection({ prov, event }) {
   return (
     <div className="drawer-section">
       <div className="drawer-section-head">
@@ -398,6 +533,10 @@ function ProvenanceSection({ prov }) {
             <small>RETRIEVAL TIMESTAMP</small>
             <b>{prov.tle_retrieved_at_iso ? isoStamp(prov.tle_retrieved_at_iso) : "UNAVAILABLE"}</b>
           </div>
+          <div>
+            <small>HISTORICAL TREND</small>
+            <b>{event?.trend_status ?? "NEWLY_DETECTED"}</b>
+          </div>
         </div>
       ) : (
         <p className="drawer-muted">No provenance metadata attached to this event.</p>
@@ -415,14 +554,40 @@ function ManeuverSection({
   maneuverResult,
   onAnalyze,
 }) {
+  const [showConstraints, setShowConstraints] = useState(false);
+  const [massKg, setMassKg] = useState("");
+  const [propKg, setPropKg] = useState("");
+  const [ispS, setIspS] = useState("");
+  const [maxDv, setMaxDv] = useState("");
+
+  const submitAnalysis = () => {
+    const constraints = {};
+    if (massKg && Number(massKg) > 0) constraints.spacecraft_mass_kg = Number(massKg);
+    if (propKg !== "" && Number(propKg) >= 0) constraints.available_propellant_kg = Number(propKg);
+    if (ispS && Number(ispS) > 0) constraints.thruster_isp_s = Number(ispS);
+    if (maxDv && Number(maxDv) > 0) constraints.max_delta_v_mps = Number(maxDv);
+    onAnalyze(Object.keys(constraints).length ? constraints : null);
+  };
+
   return (
     <div className="drawer-section">
       <div className="drawer-section-head">
         <span>
           <Compass size={13} /> AVOIDANCE MANEUVER ENGINE
         </span>
-        <b>RTN / ENCKE J2</b>
+        <button className="history-action-btn secondary" onClick={() => setShowConstraints((s) => !s)}>
+          {showConstraints ? "HIDE CONSTRAINTS" : "SPACECRAFT CONSTRAINTS"}
+        </button>
       </div>
+
+      {showConstraints ? (
+        <div className="constraints-grid">
+          <input type="number" min="1" placeholder="Wet Mass (kg)" value={massKg} onChange={(e) => setMassKg(e.target.value)} />
+          <input type="number" min="0" step="0.1" placeholder="Avail. Propellant (kg)" value={propKg} onChange={(e) => setPropKg(e.target.value)} />
+          <input type="number" min="1" placeholder="Thruster Isp (s)" value={ispS} onChange={(e) => setIspS(e.target.value)} />
+          <input type="number" min="0.05" step="0.1" placeholder="Max Delta-V (m/s)" value={maxDv} onChange={(e) => setMaxDv(e.target.value)} />
+        </div>
+      ) : null}
 
       <div className="maneuver-controls">
         <label>
@@ -436,7 +601,7 @@ function ManeuverSection({
             </option>
           </select>
         </label>
-        <button className="history-action-btn" onClick={onAnalyze} disabled={maneuverLoading}>
+        <button className="history-action-btn" onClick={submitAnalysis} disabled={maneuverLoading}>
           {maneuverLoading ? (
             <>
               <Activity className="spin" size={12} /> PROPAGATING...
@@ -474,8 +639,11 @@ function ManeuverSection({
                   </b>
                 </span>
                 <span>
-                  <small>DELTA-V</small>
-                  <b>{cand.delta_v_mps} m/s</b>
+                  <small>DELTA-V / PROP.</small>
+                  <b>
+                    {cand.delta_v_mps} m/s
+                    {cand.estimated_propellant_kg != null ? ` (~${cand.estimated_propellant_kg} kg)` : ""}
+                  </b>
                 </span>
                 <span>
                   <small>ORIG -&gt; POST MISS</small>
@@ -509,7 +677,16 @@ function ManeuverSection({
                   ))}
                 </div>
               ) : null}
-              <small className="maneuver-method">Method: {cand.calculation_method}</small>
+              {cand.constraint_violations?.length ? (
+                <div className="secondary-list">
+                  {cand.constraint_violations.map((v, idx) => (
+                    <small key={idx}>Constraint Violation: {v}</small>
+                  ))}
+                </div>
+              ) : null}
+              <small className="maneuver-method">
+                Status: {cand.operational_feasibility} · {cand.calculation_method}
+              </small>
             </div>
           ))}
         </div>

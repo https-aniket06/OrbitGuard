@@ -188,3 +188,18 @@
 .saved-cand-chip { padding:7px; border:1px solid rgba(200,211,204,.12); background:rgba(7,10,9,.5); }
 .saved-cand-chip b { display:block; font:8px 'Courier New',monospace; color:var(--cyan); }
 .saved-cand-chip small { display:block; margin-top:3px; font:8px 'Courier New',monospace; color:#91a19a; }
+
+.radar-time-scrub { padding:10px 17px; border-top:1px solid var(--line); background:rgba(8,12,11,.75); font:8px 'Courier New',monospace; color:#91a19a; }
+.radar-disclaimer { padding:7px 17px; border-top:1px solid rgba(215,163,61,.25); background:rgba(215,163,61,.06); color:#d7a33d; font:8px 'Courier New',monospace; letter-spacing:.06em; }
+.radar-time-scrub label { display:flex; align-items:center; gap:14px; }
+.radar-time-scrub b { color:var(--cyan); min-width:65px; }
+.radar-time-scrub input[type=range] { flex:1; height:3px; accent-color:var(--cyan); }
+.cdm-panel { margin-top:12px; display:flex; flex-direction:column; gap:10px; }
+.cdm-file-input { font:9px 'Courier New',monospace; color:#b4c2bd; }
+.cdm-textarea { width:100%; padding:8px; border:1px solid var(--line); background:#0c1110; color:#dce5e0; font:9px/1.4 'Courier New',monospace; resize:vertical; }
+.cdm-options { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.cdm-options input[type=number] { width:165px; padding:6px 8px; border:1px solid var(--line); background:#141a18; color:#dce5e0; font:9px 'Courier New',monospace; }
+.cdm-check { display:inline-flex; align-items:center; gap:6px; font:8px 'Courier New',monospace; color:#91a19a; }
+.constraints-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
+.constraints-grid input { padding:6px 8px; border:1px solid var(--line); background:#141a18; color:#dce5e0; font:9px 'Courier New',monospace; }
+.cancel-job-btn { margin-top:8px; width:100%; padding:5px; border:1px solid rgba(229,70,87,.45); background:rgba(229,70,87,.09); color:#ef8b95; font:8px 'Courier New',monospace; letter-spacing:.08em; }

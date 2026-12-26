@@ -319,4 +319,73 @@ def test_historical_persistence_and_api_end_to_end(monkeypatch, tmp_path):
         assert cmp_resp.status_code == 200
         cmp_data = cmp_resp.json()
         assert len(cmp_data["assessments"]) >= 1
+        assert cmp_data["trend_status"] in ("NEWLY_DETECTED", "RECURRING_STABLE", "IMPROVING", "WORSENING")
         assert len(cmp_data["maneuver_analyses"]) == 1
+
+
+def test_combined_hard_body_radius_conventions():
+    from app.probability import resolve_combined_hard_body_radius
+
+    # Sum of radii
+    hbr, src, assumed, conv = resolve_combined_hard_body_radius(radius_a_m=12.0, radius_b_m=3.0, hbr_convention="SUM_OF_RADII")
+    assert hbr == pytest.approx(15.0)
+    assert assumed is False
+    assert "SUM_OF_RADII" in conv
+
+    # RSS
+    hbr_rss, _, assumed_rss, conv_rss = resolve_combined_hard_body_radius(radius_a_m=3.0, radius_b_m=4.0, hbr_convention="RSS")
+    assert hbr_rss == pytest.approx(5.0)
+    assert assumed_rss is False
+    assert "RSS" in conv_rss
+
+    # Explicit opt-in assumed HBR
+    hbr_ass, src_ass, is_ass, _ = resolve_combined_hard_body_radius(allow_assumed_hbr=True)
+    assert hbr_ass == pytest.approx(config.DEFAULT_HARD_BODY_RADIUS_M)
+    assert is_ass is True
+    assert "ASSUMED" in src_ass
+
+    # Unavailable by default
+    hbr_none, src_none, is_ass_none, _ = resolve_combined_hard_body_radius()
+    assert hbr_none is None
+    assert is_ass_none is False
+    assert "UNAVAILABLE" in src_none
+
+
+def test_trend_classification_and_deduplication(monkeypatch, tmp_path):
+    from app.models import PairEvolutionPoint
+
+    db_file = tmp_path / "trend_dedup.db"
+    monkeypatch.setattr(config, "HISTORY_DB_PATH", db_file)
+    history.init_db(db_file)
+
+    pts = [
+        PairEvolutionPoint(
+            run_id="r1", generated_at_iso="2026-01-01T00:00:00+00:00",
+            mode="LIVE", data_source="celestrak_live",
+            miss_distance_km=10.0, relative_velocity_kmps=12.0,
+            closest_approach_iso="2026-01-02T00:00:00+00:00",
+            time_to_closest_approach_hours=24.0, risk_score=50.0, urgency="Moderate",
+        ),
+        PairEvolutionPoint(
+            run_id="r2", generated_at_iso="2026-01-01T06:00:00+00:00",
+            mode="LIVE", data_source="celestrak_live",
+            miss_distance_km=4.0, relative_velocity_kmps=12.0,
+            closest_approach_iso="2026-01-02T00:00:00+00:00",
+            time_to_closest_approach_hours=18.0, risk_score=75.0, urgency="High",
+        ),
+    ]
+    trend, miss_delta, risk_delta = history.classify_pair_trend(pts)
+    assert trend == "WORSENING"
+    assert miss_delta == pytest.approx(-6.0)
+    assert risk_delta == pytest.approx(25.0)
+
+    # Deduplication check via TestClient
+    client = TestClient(app)
+    payload = {
+        "group": "stations", "threshold_km": 50,
+        "window_hours": 24, "step_seconds": 60, "use_sample_data": True,
+    }
+    resp1 = client.post("/api/conjunctions/run", json=payload).json()
+    resp2 = client.post("/api/conjunctions/run", json=payload).json()
+    assert resp1["run_id"] == resp2["run_id"]
+    assert len(history.list_runs(db_path=db_file)) == 1

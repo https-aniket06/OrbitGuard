@@ -295,7 +295,11 @@ export default function HistoryPanel({ onLoadRun, onSelectEvent, pushToast }) {
                   {evolution.object_b ?? `NORAD ${evolution.norad_id_b}`} ({evolution.norad_id_b})
                 </b>
                 <span>
-                  {evolution.assessments.length} ASSESSMENT{evolution.assessments.length === 1 ? "" : "S"} ·{" "}
+                  TREND: <b>{evolution.trend_status}</b>
+                  {evolution.miss_distance_delta_km != null
+                    ? ` (${evolution.miss_distance_delta_km >= 0 ? "+" : ""}${fmt(evolution.miss_distance_delta_km, 3)} km)`
+                    : ""}{" "}
+                  · {evolution.assessments.length} ASSESSMENT{evolution.assessments.length === 1 ? "" : "S"} ·{" "}
                   {evolution.maneuver_analyses.length} MANEUVER ANALYS
                   {evolution.maneuver_analyses.length === 1 ? "IS" : "ES"}
                 </span>

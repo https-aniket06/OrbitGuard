@@ -74,6 +74,10 @@ def score_conjunction(
         closest_approach_iso=closest_approach_time.isoformat(),
         risk_score=round(risk, 1),
         urgency=_urgency_label(hours_to_ca),
+        tca_refined=raw.tca_refined,
+        tca_refinement_method=raw.refinement_method,
+        position_a_km=[round(x, 3) for x in raw.position_a_km] if raw.position_a_km else None,
+        position_b_km=[round(x, 3) for x in raw.position_b_km] if raw.position_b_km else None,
     )
 
 

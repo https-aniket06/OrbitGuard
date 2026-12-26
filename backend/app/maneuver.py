@@ -149,6 +149,86 @@ def propagate_post_maneuver(
     )
 
 
+def propagate_post_maneuver_finite(
+    baseline: PropagatedObject,
+    burn_idx: int,
+    rtn_dir: np.ndarray,
+    delta_v_mps: float,
+    spacecraft_mass_kg: float,
+    thruster_isp_s: float,
+    thrust_n: float,
+) -> Tuple[PropagatedObject, float]:
+    """
+    Propagate a finite-duration burn starting at `burn_idx` using Encke
+    differential two-body + J2 RK4 with continuous thrust acceleration
+    a_thrust(t) = (F / m(t)) * u_teme(r, v).
+
+    Returns (PropagatedObject, burn_duration_seconds).
+    """
+    g0 = 9.80665
+    ve_mps = thruster_isp_s * g0
+    m0 = spacecraft_mass_kg
+    mdot = thrust_n / ve_mps  # kg/s
+    prop_needed = m0 * (1.0 - float(np.exp(-delta_v_mps / ve_mps)))
+    burn_dur_s = prop_needed / mdot if mdot > 0 else 0.0
+
+    n = len(baseline.t_offsets)
+    pos_out = baseline.positions_km.copy()
+    vel_out = baseline.velocities_kmps.copy()
+
+    r_ref = baseline.positions_km[burn_idx].copy()
+    v_ref = baseline.velocities_kmps[burn_idx].copy()
+    if np.any(np.isnan(r_ref)) or np.any(np.isnan(v_ref)):
+        return baseline, burn_dur_s
+
+    r_pert = r_ref.copy()
+    v_pert = v_ref.copy()
+    t_burn_start = float(baseline.t_offsets[burn_idx])
+    t_burn_end = t_burn_start + burn_dur_s
+    max_substep = 10.0
+
+    for i in range(burn_idx + 1, n):
+        t0 = float(baseline.t_offsets[i - 1])
+        t1 = float(baseline.t_offsets[i])
+        dt_total = t1 - t0
+        if dt_total <= 0:
+            continue
+        n_sub = max(1, int(np.ceil(dt_total / max_substep)))
+        h = dt_total / n_sub
+        t_cur = t0
+        for _ in range(n_sub):
+            r_ref, v_ref = _rk4_step(r_ref, v_ref, h)
+            r_pert, v_pert = _rk4_step(r_pert, v_pert, h)
+
+            # Apply finite thrust over overlap with [t_burn_start, t_burn_end]
+            ov_start = max(t_cur, t_burn_start)
+            ov_end = min(t_cur + h, t_burn_end)
+            if ov_end > ov_start:
+                dt_burn = ov_end - ov_start
+                t_mid = 0.5 * (ov_start + ov_end) - t_burn_start
+                m_cur = max(1e-3, m0 - mdot * t_mid)
+                a_mag_kmps2 = (thrust_n / m_cur) / 1000.0
+                rot = rtn_to_teme_matrix(r_pert, v_pert)
+                u_teme = rot @ rtn_dir
+                v_pert = v_pert + u_teme * (a_mag_kmps2 * dt_burn)
+
+            t_cur += h
+
+        if not np.any(np.isnan(pos_out[i])):
+            pos_out[i] = pos_out[i] + (r_pert - r_ref)
+            vel_out[i] = vel_out[i] + (v_pert - v_ref)
+
+    return (
+        PropagatedObject(
+            record=baseline.record,
+            t_offsets=baseline.t_offsets,
+            positions_km=pos_out,
+            velocities_kmps=vel_out,
+        ),
+        round(burn_dur_s, 2),
+    )
+
+
 def _screen_secondary_conjunctions(
     maneuvered_obj: PropagatedObject,
     threat_norad_id: str,
@@ -192,14 +272,31 @@ def _evaluate_single_burn(
     allow_assumed_sigma: bool,
     assumed_sigma_km: Optional[float],
     hard_body_radius_m: Optional[float],
-) -> Tuple[PropagatedObject, float, float, float, Optional[float]]:
-    """Apply a candidate burn and return (post_obj, miss_km, tca_s, risk_score, pc)."""
-    r_burn = maneuvered_base.positions_km[burn_idx]
-    v_burn = maneuvered_base.velocities_kmps[burn_idx]
-    rot = rtn_to_teme_matrix(r_burn, v_burn)
-    dv_teme_kmps = rot @ (rtn_dir * (delta_v_mps / 1000.0))
+    spacecraft_mass_kg: Optional[float] = None,
+    thruster_isp_s: Optional[float] = None,
+    thrust_n: Optional[float] = None,
+) -> Tuple[PropagatedObject, float, float, float, Optional[float], Optional[float], str]:
+    """Apply a candidate burn (finite if mass+Isp+thrust provided, else impulsive) and return metrics."""
+    if spacecraft_mass_kg and thruster_isp_s and thrust_n:
+        post_obj, burn_dur_s = propagate_post_maneuver_finite(
+            baseline=maneuvered_base,
+            burn_idx=burn_idx,
+            rtn_dir=rtn_dir,
+            delta_v_mps=delta_v_mps,
+            spacecraft_mass_kg=spacecraft_mass_kg,
+            thruster_isp_s=thruster_isp_s,
+            thrust_n=thrust_n,
+        )
+        burn_model = "FINITE_BURN_RK4"
+    else:
+        r_burn = maneuvered_base.positions_km[burn_idx]
+        v_burn = maneuvered_base.velocities_kmps[burn_idx]
+        rot = rtn_to_teme_matrix(r_burn, v_burn)
+        dv_teme_kmps = rot @ (rtn_dir * (delta_v_mps / 1000.0))
+        post_obj = propagate_post_maneuver(maneuvered_base, burn_idx, dv_teme_kmps)
+        burn_dur_s = None
+        burn_model = "IMPULSIVE"
 
-    post_obj = propagate_post_maneuver(maneuvered_base, burn_idx, dv_teme_kmps)
     post_slice = PropagatedObject(
         record=post_obj.record,
         t_offsets=post_obj.t_offsets[burn_idx:],
@@ -214,7 +311,7 @@ def _evaluate_single_burn(
     )
     ca = _closest_approach(post_slice, threat_slice)
     if ca is None:
-        return post_obj, 0.0, 0.0, 100.0, None
+        return post_obj, 0.0, 0.0, 100.0, None, burn_dur_s, burn_model
 
     scored = score_conjunction(ca, threshold_km=threshold_km, propagation_start=propagation_start)
     idx_ca = int(np.argmin(np.abs(post_obj.t_offsets - ca.t_offset_seconds)))
@@ -231,7 +328,7 @@ def _evaluate_single_burn(
         )
         pc_val = prob.collision_probability
 
-    return post_obj, scored.miss_distance_km, ca.t_offset_seconds, scored.risk_score, pc_val
+    return post_obj, scored.miss_distance_km, ca.t_offset_seconds, scored.risk_score, pc_val, burn_dur_s, burn_model
 
 
 def analyze_avoidance_maneuvers(
@@ -333,6 +430,24 @@ def analyze_avoidance_maneuvers(
     ]
 
     dv_levels_mps = [0.1, 0.25, 0.5, 1.0, 2.0, 5.0]
+    constraints = req.constraints
+    has_constraints = constraints is not None and any(
+        [
+            constraints.spacecraft_mass_kg is not None,
+            constraints.available_propellant_kg is not None,
+            constraints.thruster_isp_s is not None,
+            constraints.max_delta_v_mps is not None,
+            constraints.min_lead_time_hours is not None,
+            constraints.max_lead_time_hours is not None,
+            bool(constraints.burn_exclusion_windows),
+        ]
+    )
+    if constraints and constraints.max_delta_v_mps is not None:
+        capped = [dv for dv in dv_levels_mps if dv <= constraints.max_delta_v_mps]
+        if not capped:
+            capped = [float(constraints.max_delta_v_mps)]
+        dv_levels_mps = capped
+
     candidates: List[ManeuverCandidate] = []
 
     for m_type, rec_dir, rtn_vec, desired_lead_s in specs:
@@ -351,7 +466,7 @@ def analyze_avoidance_maneuvers(
         chosen = None
         best_fallback = None
         for dv in dv_levels_mps:
-            post_obj, pred_miss, _, post_risk, post_pc = _evaluate_single_burn(
+            post_obj, pred_miss, _, post_risk, post_pc, burn_dur_s, burn_model = _evaluate_single_burn(
                 maneuvered_base=maneuver_obj,
                 threat_obj=threat_obj,
                 burn_idx=burn_idx,
@@ -362,15 +477,20 @@ def analyze_avoidance_maneuvers(
                 allow_assumed_sigma=req.allow_assumed_sigma,
                 assumed_sigma_km=req.assumed_sigma_km,
                 hard_body_radius_m=req.hard_body_radius_m,
+                spacecraft_mass_kg=constraints.spacecraft_mass_kg if constraints else None,
+                thruster_isp_s=constraints.thruster_isp_s if constraints else None,
+                thrust_n=constraints.thrust_n if constraints else None,
             )
-            entry = (dv, post_obj, pred_miss, post_risk, post_pc)
+            entry = (dv, post_obj, pred_miss, post_risk, post_pc, burn_dur_s, burn_model)
             if best_fallback is None or pred_miss > best_fallback[2]:
                 best_fallback = entry
             if pred_miss >= target_miss_km:
                 chosen = entry
                 break
 
-        dv_mps, post_obj, pred_miss, post_risk, post_pc = chosen if chosen is not None else best_fallback
+        dv_mps, post_obj, pred_miss, post_risk, post_pc, burn_dur_s, burn_model = (
+            chosen if chosen is not None else best_fallback
+        )
 
         secondaries = _screen_secondary_conjunctions(
             maneuvered_obj=post_obj,
@@ -393,11 +513,66 @@ def analyze_avoidance_maneuvers(
         else:
             feasibility = "MATHEMATICALLY_EVALUATED_ONLY"
 
+        # Evaluate optional spacecraft propulsion & operational constraints
+        est_prop_kg: Optional[float] = None
+        violations: List[str] = []
+        if has_constraints and constraints is not None:
+            if constraints.spacecraft_mass_kg is not None and constraints.thruster_isp_s is not None:
+                g0 = 9.80665
+                est_prop_kg = round(
+                    constraints.spacecraft_mass_kg
+                    * (1.0 - float(np.exp(-dv_mps / (constraints.thruster_isp_s * g0)))),
+                    4,
+                )
+                if (
+                    constraints.available_propellant_kg is not None
+                    and est_prop_kg > constraints.available_propellant_kg
+                ):
+                    violations.append(
+                        f"Estimated propellant {est_prop_kg} kg exceeds available {constraints.available_propellant_kg} kg."
+                    )
+            if constraints.max_delta_v_mps is not None and dv_mps > constraints.max_delta_v_mps:
+                violations.append(
+                    f"Required Delta-V {dv_mps} m/s exceeds max allowable {constraints.max_delta_v_mps} m/s."
+                )
+            if constraints.min_lead_time_hours is not None and actual_lead_h < constraints.min_lead_time_hours:
+                violations.append(
+                    f"Lead time {actual_lead_h} h is below minimum {constraints.min_lead_time_hours} h."
+                )
+            if constraints.max_lead_time_hours is not None and actual_lead_h > constraints.max_lead_time_hours:
+                violations.append(
+                    f"Lead time {actual_lead_h} h exceeds maximum {constraints.max_lead_time_hours} h."
+                )
+            if constraints.burn_duration_limit_s is not None and burn_dur_s is not None and burn_dur_s > constraints.burn_duration_limit_s:
+                violations.append(
+                    f"Finite burn duration {burn_dur_s} s exceeds limit {constraints.burn_duration_limit_s} s."
+                )
+            exec_dt = datetime.fromisoformat(exec_iso)
+            for win in constraints.burn_exclusion_windows:
+                if len(win) == 2:
+                    try:
+                        w_start = datetime.fromisoformat(win[0])
+                        w_end = datetime.fromisoformat(win[1])
+                        if w_start <= exec_dt <= w_end:
+                            violations.append(f"Execution time falls inside burn-exclusion window {win[0]}..{win[1]}.")
+                    except ValueError:
+                        pass
+
+            op_feasibility = (
+                "INFEASIBLE_UNDER_CONSTRAINTS" if violations else "CONSTRAINTS_SATISFIED_NOT_FLIGHT_READY"
+            )
+            if violations:
+                feasibility = "INFEASIBLE_UNDER_CONSTRAINTS"
+        else:
+            op_feasibility = "UNCONSTRAINED_MATHEMATICAL_ONLY"
+
         limitations = [
-            "Spacecraft propulsion, thruster Isp, fuel mass, and attitude slewing constraints are not modeled.",
+            "Attitude slewing, thruster duty cycle, and ground-commanding latency are not modeled.",
             "Secondary object is assumed non-maneuvering.",
             "Encke J2 differential propagation assumes negligible differential atmospheric drag over the burn-to-TCA interval.",
         ]
+        if not has_constraints:
+            limitations.insert(0, "No spacecraft propulsion/mass constraints supplied; unconstrained mathematical evaluation only.")
         if baseline_pc is None:
             limitations.append("Post-maneuver Pc is unavailable because validated covariance was not supplied.")
 
@@ -410,6 +585,9 @@ def analyze_avoidance_maneuvers(
                 execution_time_iso=exec_iso,
                 lead_time_hours=actual_lead_h,
                 delta_v_mps=dv_mps,
+                burn_duration_seconds=burn_dur_s,
+                burn_model=burn_model,
+                estimated_propellant_kg=est_prop_kg,
                 original_miss_distance_km=baseline_scored.miss_distance_km,
                 predicted_miss_distance_km=round(pred_miss, 3),
                 miss_distance_change_km=miss_change,
@@ -420,6 +598,8 @@ def analyze_avoidance_maneuvers(
                 risk_reduction=risk_red,
                 secondary_conjunctions=secondaries,
                 feasibility_status=feasibility,
+                operational_feasibility=op_feasibility,
+                constraint_violations=violations,
                 calculation_method="Encke differential Cowell RK4 (two-body + J2) anchored to SGP4 baseline state at burn epoch",
                 supporting_assumptions=[
                     f"Impulsive burn of {dv_mps} m/s along {rec_dir} at {actual_lead_h} h before TCA.",

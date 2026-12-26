@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from . import config
 from .models import (
@@ -118,6 +119,111 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 ON tle_snapshots(run_id);
             """
         )
+
+
+def classify_pair_trend(
+    assessments: List[PairEvolutionPoint],
+) -> Tuple[str, Optional[float], Optional[float]]:
+    """
+    Classify a conjunction pair's trajectory evolution from real historical
+    assessments: NO_DATA, NEWLY_DETECTED, WORSENING, IMPROVING, or RECURRING_STABLE.
+    """
+    if not assessments:
+        return "NO_DATA", None, None
+    if len(assessments) == 1:
+        return "NEWLY_DETECTED", None, None
+    prev = assessments[-2]
+    latest = assessments[-1]
+    miss_delta = round(latest.miss_distance_km - prev.miss_distance_km, 3)
+    risk_delta = round(latest.risk_score - prev.risk_score, 1)
+    if miss_delta < -0.05:
+        trend = "WORSENING"
+    elif miss_delta > 0.05:
+        trend = "IMPROVING"
+    else:
+        trend = "RECURRING_STABLE"
+    return trend, miss_delta, risk_delta
+
+
+def classify_event_against_history(
+    norad_id_a: str,
+    norad_id_b: str,
+    current_miss_km: float,
+    db_path: Optional[Path] = None,
+) -> Tuple[str, int]:
+    """
+    Compare a newly screened conjunction against prior stored assessments
+    for the same NORAD pair without fabricating history.
+    """
+    init_db(db_path)
+    with _connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT c.miss_distance_km
+            FROM conjunction_events c
+            JOIN screening_runs r ON c.run_id = r.run_id
+            WHERE (c.norad_id_a = ? AND c.norad_id_b = ?)
+               OR (c.norad_id_a = ? AND c.norad_id_b = ?)
+            ORDER BY r.generated_at_iso ASC
+            """,
+            (norad_id_a, norad_id_b, norad_id_b, norad_id_a),
+        ).fetchall()
+
+    count = len(rows)
+    if count == 0:
+        return "NEWLY_DETECTED", 0
+    prev_miss = float(rows[-1]["miss_distance_km"])
+    delta = current_miss_km - prev_miss
+    if delta < -0.05:
+        return "WORSENING", count
+    if delta > 0.05:
+        return "IMPROVING", count
+    return "RECURRING_STABLE", count
+
+
+def find_recent_duplicate_run(
+    group: str,
+    mode: str,
+    data_source: str,
+    window_hours: float,
+    threshold_km: float,
+    step_seconds: float,
+    objects_tracked: int,
+    event_count: int,
+    reference_time: datetime,
+    dedup_window_seconds: float = 10.0,
+    db_path: Optional[Path] = None,
+) -> Optional[str]:
+    """
+    Return an existing run_id if an identical screening run was recorded
+    within `dedup_window_seconds` (prevents accidental double-click duplicates).
+    """
+    init_db(db_path)
+    cutoff = (reference_time - timedelta(seconds=dedup_window_seconds)).isoformat()
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT run_id FROM screening_runs
+            WHERE group_name = ? AND mode = ? AND data_source = ?
+              AND window_hours = ? AND threshold_km = ? AND step_seconds = ?
+              AND objects_tracked = ? AND event_count = ?
+              AND generated_at_iso >= ?
+            ORDER BY generated_at_iso DESC
+            LIMIT 1
+            """,
+            (
+                group,
+                mode,
+                data_source,
+                window_hours,
+                threshold_km,
+                step_seconds,
+                objects_tracked,
+                event_count,
+                cutoff,
+            ),
+        ).fetchone()
+    return row["run_id"] if row else None
 
 
 def save_screening_run(
@@ -516,12 +622,16 @@ def get_pair_evolution(
 
     object_a = rows[-1]["object_a"] if rows else None
     object_b = rows[-1]["object_b"] if rows else None
+    trend_status, miss_delta, risk_delta = classify_pair_trend(assessments)
 
     return PairEvolutionResponse(
         norad_id_a=norad_id_a,
         norad_id_b=norad_id_b,
         object_a=object_a,
         object_b=object_b,
+        trend_status=trend_status,
+        miss_distance_delta_km=miss_delta,
+        risk_score_delta=risk_delta,
         assessments=assessments,
         maneuver_analyses=[
             ManeuverAnalysisResponse.model_validate_json(m["response_json"])

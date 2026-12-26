@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from . import config
@@ -40,6 +40,8 @@ class ProbabilityAssessment(BaseModel):
     assumed_sigma_km: Optional[float] = None
     combined_hard_body_radius_m: Optional[float] = None
     hard_body_radius_source: str
+    hard_body_radius_is_assumed: bool = False
+    hard_body_radius_convention: Optional[str] = None
     confidence_level: str
     confidence_methodology: str
     b_plane_miss_distance_km: Optional[float] = None
@@ -95,6 +97,12 @@ class ConjunctionEvent(BaseModel):
     urgency: str  # "Critical" | "High" | "Moderate" | "Low"
     probability: Optional[ProbabilityAssessment] = None
     provenance: Optional[EventProvenance] = None
+    trend_status: Optional[str] = None
+    prior_assessments_count: int = 0
+    tca_refined: bool = False
+    tca_refinement_method: str = "DISCRETE_GRID"
+    position_a_km: Optional[List[float]] = None
+    position_b_km: Optional[List[float]] = None
 
 
 class ConjunctionRequest(BaseModel):
@@ -107,6 +115,18 @@ class ConjunctionRequest(BaseModel):
     allow_assumed_sigma: bool = False
     assumed_sigma_km: Optional[float] = Field(default=None, gt=0)
     hard_body_radius_m: Optional[float] = Field(default=None, gt=0)
+    object_radii_m: Optional[Dict[str, float]] = None
+    allow_assumed_hbr: bool = False
+    hbr_convention: str = "SUM_OF_RADII"
+
+
+class ScreenedObjectPosition(BaseModel):
+    """Real SGP4-propagated position of a screened object in TEME frame."""
+
+    norad_id: str
+    name: str
+    position_km: List[float]
+    altitude_km: float
 
 
 class ConjunctionResponse(BaseModel):
@@ -119,12 +139,25 @@ class ConjunctionResponse(BaseModel):
     step_seconds: float = config.DEFAULT_STEP_SECONDS
     provenance: Optional[DataProvenance] = None
     events: List[ConjunctionEvent]
+    object_positions: List[ScreenedObjectPosition] = Field(default_factory=list)
+    positions_timestamp_iso: Optional[str] = None
 
 
 class HealthResponse(BaseModel):
     status: str
     version: str
     sample_data_available: bool
+
+
+class ScreeningJobStatus(BaseModel):
+    job_id: str
+    status: str  # "QUEUED" | "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED"
+    stage: str
+    completed_items: Optional[int] = None
+    total_items: Optional[int] = None
+    progress_percent: Optional[float] = None
+    error: Optional[str] = None
+    result: Optional[ConjunctionResponse] = None
 
 
 class CovarianceInput(BaseModel):
@@ -143,10 +176,43 @@ class ProbabilityEvaluationRequest(BaseModel):
     velocity_b_kmps: List[float]
     covariance_a: Optional[CovarianceInput] = None
     covariance_b: Optional[CovarianceInput] = None
-    hard_body_radius_m: float = Field(default=config.DEFAULT_HARD_BODY_RADIUS_M, gt=0)
-    hard_body_radius_source: str = "USER_SUPPLIED"
+    hard_body_radius_m: Optional[float] = Field(default=None, gt=0)
+    hard_body_radius_source: Optional[str] = None
+    radius_a_m: Optional[float] = Field(default=None, gt=0)
+    radius_b_m: Optional[float] = Field(default=None, gt=0)
+    allow_assumed_hbr: bool = False
+    hbr_convention: str = "SUM_OF_RADII"
     allow_assumed_sigma: bool = False
     assumed_sigma_km: Optional[float] = Field(default=None, gt=0)
+
+
+class CDMEvaluationRequest(BaseModel):
+    cdm_content: str
+    hard_body_radius_m: Optional[float] = Field(default=None, gt=0)
+    allow_assumed_hbr: bool = False
+
+
+class CDMEvaluationResponse(BaseModel):
+    format: str
+    tca_iso: str
+    reference_frame: str
+    frame_conversion_applied: bool = False
+    state_epoch_1_iso: Optional[str] = None
+    state_epoch_2_iso: Optional[str] = None
+    covariance_epoch_1_iso: Optional[str] = None
+    covariance_epoch_2_iso: Optional[str] = None
+    covariance_propagation_method: str = "NONE (Evaluated at source TCA epoch)"
+    object1_id: str
+    object1_name: str
+    object2_id: str
+    object2_name: str
+    miss_distance_km: float
+    relative_velocity_kmps: float
+    covariance_parsed: bool
+    probability: ProbabilityAssessment
+    parser_note: str = (
+        "Subset CCSDS CDM parser (state vectors, RTN/Cartesian 3x3 position covariance, HBR, IAU-76/FK5 inertial frame conversion without external EOP); not a full CCSDS 508.0-B-1 schema validator."
+    )
 
 
 class SecondaryConjunction(BaseModel):
@@ -160,6 +226,20 @@ class SecondaryConjunction(BaseModel):
     time_to_closest_approach_hours: float
 
 
+class SpacecraftConstraints(BaseModel):
+    """Optional operator-supplied spacecraft propulsion & mission constraints."""
+
+    spacecraft_mass_kg: Optional[float] = Field(default=None, gt=0)
+    available_propellant_kg: Optional[float] = Field(default=None, ge=0)
+    thruster_isp_s: Optional[float] = Field(default=None, gt=0)
+    thrust_n: Optional[float] = Field(default=None, gt=0)
+    max_delta_v_mps: Optional[float] = Field(default=None, gt=0)
+    min_lead_time_hours: Optional[float] = Field(default=None, ge=0)
+    max_lead_time_hours: Optional[float] = Field(default=None, gt=0)
+    burn_duration_limit_s: Optional[float] = Field(default=None, gt=0)
+    burn_exclusion_windows: List[List[str]] = Field(default_factory=list)
+
+
 class ManeuverCandidate(BaseModel):
     """A mathematically evaluated candidate avoidance maneuver."""
 
@@ -170,6 +250,9 @@ class ManeuverCandidate(BaseModel):
     execution_time_iso: str
     lead_time_hours: float
     delta_v_mps: float
+    burn_duration_seconds: Optional[float] = None
+    burn_model: str = "IMPULSIVE"
+    estimated_propellant_kg: Optional[float] = None
     original_miss_distance_km: float
     predicted_miss_distance_km: float
     miss_distance_change_km: float
@@ -180,6 +263,8 @@ class ManeuverCandidate(BaseModel):
     risk_reduction: float
     secondary_conjunctions: List[SecondaryConjunction] = Field(default_factory=list)
     feasibility_status: str
+    operational_feasibility: str = "UNCONSTRAINED_MATHEMATICAL_ONLY"
+    constraint_violations: List[str] = Field(default_factory=list)
     calculation_method: str
     supporting_assumptions: List[str]
     limitations: List[str]
@@ -199,6 +284,7 @@ class ManeuverAnalysisRequest(BaseModel):
     allow_assumed_sigma: bool = False
     assumed_sigma_km: Optional[float] = Field(default=None, gt=0)
     hard_body_radius_m: Optional[float] = Field(default=None, gt=0)
+    constraints: Optional[SpacecraftConstraints] = None
 
 
 class ManeuverAnalysisResponse(BaseModel):
@@ -290,5 +376,8 @@ class PairEvolutionResponse(BaseModel):
     norad_id_b: str
     object_a: Optional[str] = None
     object_b: Optional[str] = None
+    trend_status: str = "NO_DATA"
+    miss_distance_delta_km: Optional[float] = None
+    risk_score_delta: Optional[float] = None
     assessments: List[PairEvolutionPoint]
     maneuver_analyses: List[ManeuverAnalysisResponse] = Field(default_factory=list)

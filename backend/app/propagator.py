@@ -11,7 +11,7 @@ scoring logic lives here.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, NamedTuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import numpy as np
 
@@ -73,6 +73,32 @@ def propagate_object(
         positions_km=positions,
         velocities_kmps=velocities,
     )
+
+
+def propagate_at_offset(
+    record: TLERecord,
+    start: datetime,
+    t_offset_seconds: float,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """
+    Evaluate SGP4 position (km) and velocity (km/s) in TEME frame at an
+    arbitrary continuous time offset from `start`. Returns None if SGP4 fails
+    or the TLE is invalid.
+    """
+    try:
+        from sgp4.api import Satrec, jday
+
+        satellite = Satrec.twoline2rv(record.line1, record.line2)
+        t = start + timedelta(seconds=float(t_offset_seconds))
+        jd, fr = jday(
+            t.year, t.month, t.day, t.hour, t.minute, t.second + t.microsecond / 1e6
+        )
+        error_code, position, velocity = satellite.sgp4(jd, fr)
+        if error_code != 0:
+            return None
+        return np.asarray(position, dtype=np.float64), np.asarray(velocity, dtype=np.float64)
+    except Exception:
+        return None
 
 
 def propagate_all(
