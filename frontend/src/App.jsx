@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { AlertTriangle, Compass, Download, FileSpreadsheet, FileText, History, Radio, Satellite } from "lucide-react";
+import { AlertTriangle, Bell, Compass, Download, FileSpreadsheet, FileText, History, Radio, Satellite } from "lucide-react";
 
 import {
   cancelScreeningJob,
@@ -23,6 +23,7 @@ import DeckHeader from "./components/DeckHeader";
 import FlightDrawer from "./components/FlightDrawer";
 import GuidedDemoBar from "./components/GuidedDemoBar";
 import HistoryPanel from "./components/HistoryPanel";
+import MonitoringPanel from "./components/MonitoringPanel";
 import KpiStrip from "./components/KpiStrip";
 import LedgerPanel from "./components/LedgerPanel";
 import Panel from "./components/Panel";
@@ -355,6 +356,12 @@ export default function App() {
                   <History size={12} /> HISTORY
                 </button>
                 <button
+                  className={activeView === "monitoring" ? "active" : ""}
+                  onClick={() => setActiveView("monitoring")}
+                >
+                  <Bell size={12} /> MONITORING
+                </button>
+                <button
                   className={demoOpen ? "active" : ""}
                   onClick={() => setDemoOpen((o) => !o)}
                   title="Toggle Guided Jury Presentation Mode"
@@ -430,6 +437,8 @@ export default function App() {
               onSelectEvent={(ev) => setSelected(ev)}
               pushToast={pushToast}
             />
+          ) : activeView === "monitoring" ? (
+            <MonitoringPanel useSampleDataDefault={controls.useSampleData} pushToast={pushToast} />
           ) : (
             <>
               <KpiStrip metrics={metrics} thresholdKm={controls.thresholdKm} hasRun={hasRun} />

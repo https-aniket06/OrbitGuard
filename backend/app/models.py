@@ -447,3 +447,123 @@ class PairEvolutionResponse(BaseModel):
     risk_score_delta: Optional[float] = None
     assessments: List[PairEvolutionPoint]
     maneuver_analyses: List[ManeuverAnalysisResponse] = Field(default_factory=list)
+
+
+class WatchlistCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    norad_ids: List[str] = Field(..., min_length=1, max_length=100)
+    enabled: bool = True
+    catalog_group: str = Field(default="stations", min_length=1, max_length=64)
+    use_sample_data: bool = False
+    interval_minutes: float = Field(default=60.0, ge=1.0, le=10080.0)
+    window_hours: float = Field(default=24.0, gt=0.0, le=336.0)
+    threshold_km: float = Field(default=25.0, gt=0.0, le=5000.0)
+    step_seconds: float = Field(default=60.0, ge=5.0, le=3600.0)
+    risk_alert_threshold: float = Field(default=50.0, ge=0.0, le=100.0)
+    notification_channels: List[str] = Field(default_factory=lambda: ["IN_APP"])
+    retention_days: int = Field(default=30, ge=1, le=3650)
+    timezone_display: str = Field(default="UTC", min_length=1, max_length=40)
+
+
+class WatchlistUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=500)
+    norad_ids: Optional[List[str]] = Field(default=None, min_length=1, max_length=100)
+    enabled: Optional[bool] = None
+    catalog_group: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    use_sample_data: Optional[bool] = None
+    interval_minutes: Optional[float] = Field(default=None, ge=1.0, le=10080.0)
+    window_hours: Optional[float] = Field(default=None, gt=0.0, le=336.0)
+    threshold_km: Optional[float] = Field(default=None, gt=0.0, le=5000.0)
+    step_seconds: Optional[float] = Field(default=None, ge=5.0, le=3600.0)
+    risk_alert_threshold: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    notification_channels: Optional[List[str]] = None
+    retention_days: Optional[int] = Field(default=None, ge=1, le=3650)
+    timezone_display: Optional[str] = Field(default=None, min_length=1, max_length=40)
+
+
+class WatchlistRecord(BaseModel):
+    watchlist_id: str
+    owner_scope: str
+    name: str
+    description: str
+    norad_ids: List[str]
+    enabled: bool
+    catalog_group: str
+    use_sample_data: bool
+    interval_minutes: float
+    window_hours: float
+    threshold_km: float
+    step_seconds: float
+    risk_alert_threshold: float
+    notification_channels: List[str]
+    retention_days: int
+    timezone_display: str
+    last_run_id: Optional[str] = None
+    last_screened_at_iso: Optional[str] = None
+    next_run_at_iso: Optional[str] = None
+    last_status: str
+    last_error: Optional[str] = None
+    created_at_iso: str
+    updated_at_iso: str
+    threshold_note: str = (
+        "Configurable demonstration threshold (geometric risk 0-100); NOT a validated operational collision criterion."
+    )
+
+
+class MonitoringAlertRecord(BaseModel):
+    alert_id: str
+    owner_scope: str
+    watchlist_id: str
+    run_id: str
+    job_id: Optional[str] = None
+    norad_id_a: str
+    norad_id_b: str
+    object_a: str
+    object_b: str
+    tca_iso: str
+    miss_distance_km: float
+    risk_score: float
+    collision_probability: Optional[float] = None
+    alert_threshold_used: float
+    data_source: str
+    mode: str
+    tle_epoch_a_iso: Optional[str] = None
+    tle_epoch_b_iso: Optional[str] = None
+    state: str  # NEW | ACKNOWLEDGED | RESOLVED | DISMISSED
+    notification_status: str
+    occurrence_count: int
+    created_at_iso: str
+    updated_at_iso: str
+
+
+class AlertStateUpdateRequest(BaseModel):
+    state: str = Field(..., pattern="^(NEW|ACKNOWLEDGED|RESOLVED|DISMISSED)$")
+    note: Optional[str] = Field(default=None, max_length=300)
+
+
+class NotificationRecord(BaseModel):
+    notification_id: str
+    owner_scope: str
+    alert_id: str
+    watchlist_id: str
+    channel: str
+    status: str
+    attempts: int
+    max_attempts: int
+    last_error: Optional[str] = None
+    message: str
+    created_at_iso: str
+    updated_at_iso: str
+
+
+class WatchlistScreeningResult(BaseModel):
+    watchlist: WatchlistRecord
+    run_id: str
+    job_id: Optional[str] = None
+    events_detected: int
+    alerts_created: int
+    alerts_updated: int
+    email_delivery_status: str
+    provenance: DataProvenance

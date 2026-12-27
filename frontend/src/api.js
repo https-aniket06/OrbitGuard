@@ -348,3 +348,58 @@ export function getTles({ group = "stations", useSampleData = false } = {}) {
   });
   return request(`/api/tles?${params}`, { timeoutMs: 30_000 });
 }
+
+
+export function listWatchlists() {
+  return request("/api/watchlists", { timeoutMs: 15_000 });
+}
+
+export function createWatchlist(payload) {
+  return request("/api/watchlists", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    timeoutMs: 15_000,
+  });
+}
+
+export function updateWatchlist(watchlistId, payload) {
+  return request(`/api/watchlists/${encodeURIComponent(watchlistId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+    timeoutMs: 15_000,
+  });
+}
+
+export function deleteWatchlist(watchlistId) {
+  return request(`/api/watchlists/${encodeURIComponent(watchlistId)}`, {
+    method: "DELETE",
+    timeoutMs: 15_000,
+  });
+}
+
+export function runWatchlistNow(watchlistId) {
+  return request(`/api/watchlists/${encodeURIComponent(watchlistId)}/run`, {
+    method: "POST",
+    timeoutMs: 90_000,
+  });
+}
+
+export function listAlerts({ watchlistId = "", state = "" } = {}) {
+  const params = new URLSearchParams();
+  if (watchlistId) params.set("watchlist_id", watchlistId);
+  if (state) params.set("state", state);
+  const q = params.toString();
+  return request(`/api/alerts${q ? `?${q}` : ""}`, { timeoutMs: 15_000 });
+}
+
+export function updateAlertState(alertId, state, note = "") {
+  return request(`/api/alerts/${encodeURIComponent(alertId)}/state`, {
+    method: "PATCH",
+    body: JSON.stringify({ state, note: note || null }),
+    timeoutMs: 15_000,
+  });
+}
+
+export function listNotifications() {
+  return request("/api/notifications", { timeoutMs: 15_000 });
+}

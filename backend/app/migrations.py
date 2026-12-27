@@ -122,14 +122,108 @@ _MIGRATIONS: List[Tuple[int, str, str]] = [
             ON screening_jobs(status);
         """,
     ),
+    (
+        3,
+        "watchlists_alerts_notifications_schema",
+        """
+        CREATE TABLE IF NOT EXISTS watchlists (
+            watchlist_id TEXT PRIMARY KEY,
+            owner_scope TEXT NOT NULL DEFAULT 'default',
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            norad_ids_json TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            catalog_group TEXT NOT NULL DEFAULT 'stations',
+            use_sample_data INTEGER NOT NULL DEFAULT 0,
+            interval_minutes REAL NOT NULL DEFAULT 60.0,
+            window_hours REAL NOT NULL DEFAULT 24.0,
+            threshold_km REAL NOT NULL DEFAULT 25.0,
+            step_seconds REAL NOT NULL DEFAULT 60.0,
+            risk_alert_threshold REAL NOT NULL DEFAULT 50.0,
+            notification_channels_json TEXT NOT NULL DEFAULT '["IN_APP"]',
+            retention_days INTEGER NOT NULL DEFAULT 30,
+            timezone_display TEXT NOT NULL DEFAULT 'UTC',
+            last_run_id TEXT,
+            last_screened_at_iso TEXT,
+            next_run_at_iso TEXT,
+            last_status TEXT NOT NULL DEFAULT 'NEVER_RUN',
+            last_error TEXT,
+            created_at_iso TEXT NOT NULL,
+            updated_at_iso TEXT NOT NULL,
+            deleted_at_iso TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS monitoring_alerts (
+            alert_id TEXT PRIMARY KEY,
+            owner_scope TEXT NOT NULL DEFAULT 'default',
+            watchlist_id TEXT NOT NULL REFERENCES watchlists(watchlist_id),
+            run_id TEXT NOT NULL,
+            job_id TEXT,
+            dedup_key TEXT NOT NULL,
+            norad_id_a TEXT NOT NULL,
+            norad_id_b TEXT NOT NULL,
+            object_a TEXT NOT NULL,
+            object_b TEXT NOT NULL,
+            tca_iso TEXT NOT NULL,
+            miss_distance_km REAL NOT NULL,
+            risk_score REAL NOT NULL,
+            collision_probability REAL,
+            alert_threshold_used REAL NOT NULL,
+            data_source TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            tle_epoch_a_iso TEXT,
+            tle_epoch_b_iso TEXT,
+            state TEXT NOT NULL DEFAULT 'NEW',
+            notification_status TEXT NOT NULL DEFAULT 'IN_APP_DELIVERED',
+            occurrence_count INTEGER NOT NULL DEFAULT 1,
+            created_at_iso TEXT NOT NULL,
+            updated_at_iso TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS alert_audit_log (
+            audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            alert_id TEXT NOT NULL REFERENCES monitoring_alerts(alert_id) ON DELETE CASCADE,
+            owner_scope TEXT NOT NULL,
+            old_state TEXT,
+            new_state TEXT NOT NULL,
+            note TEXT,
+            changed_at_iso TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS notifications (
+            notification_id TEXT PRIMARY KEY,
+            owner_scope TEXT NOT NULL DEFAULT 'default',
+            alert_id TEXT NOT NULL REFERENCES monitoring_alerts(alert_id) ON DELETE CASCADE,
+            watchlist_id TEXT NOT NULL REFERENCES watchlists(watchlist_id),
+            channel TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            last_error TEXT,
+            message TEXT NOT NULL,
+            created_at_iso TEXT NOT NULL,
+            updated_at_iso TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_watchlists_owner_enabled
+            ON watchlists(owner_scope, enabled, deleted_at_iso);
+        CREATE INDEX IF NOT EXISTS idx_alerts_owner_state
+            ON monitoring_alerts(owner_scope, state, watchlist_id);
+        CREATE INDEX IF NOT EXISTS idx_alerts_dedup
+            ON monitoring_alerts(owner_scope, dedup_key);
+        CREATE INDEX IF NOT EXISTS idx_notifications_owner
+            ON notifications(owner_scope, status, created_at_iso);
+        """,
+    ),
 ]
 
 
 def _connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
     target = db_path or config.HISTORY_DB_PATH
     target.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(target), timeout=10.0)
+    conn = sqlite3.connect(str(target), timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 

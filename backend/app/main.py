@@ -23,18 +23,20 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import assistant, config, dimensions, history, jobs_store, migrations
+from . import assistant, config, dimensions, history, jobs_store, migrations, monitoring
 from .cdm_parser import CDMParseError, parse_and_evaluate_cdm
 from .conjunction import find_conjunctions
 from .dimensions import SpacecraftDimension
 from .logging_utils import get_logger
 from .maneuver import analyze_avoidance_maneuvers, simulate_maneuver_trajectory
+from .scheduler import scheduler
 from .security import client_identifier, rate_limiter, require_api_key
 from .models import (
+    AlertStateUpdateRequest,
     AssistantExplainRequest,
     AssistantExplainResponse,
     CDMEvaluationRequest,
@@ -51,12 +53,18 @@ from .models import (
     ManeuverAnalysisResponse,
     ManeuverSimulationRequest,
     ManeuverSimulationResponse,
+    MonitoringAlertRecord,
+    NotificationRecord,
     PairEvolutionResponse,
     ProbabilityAssessment,
     ProbabilityEvaluationRequest,
     ScreenedObjectPosition,
     ScreeningJobStatus,
     TLERecord,
+    WatchlistCreateRequest,
+    WatchlistRecord,
+    WatchlistScreeningResult,
+    WatchlistUpdateRequest,
 )
 from .probability import assess_conjunction_probability
 from .propagator import PropagatedObject, propagate_all, propagate_at_offset, propagate_object
@@ -77,11 +85,15 @@ async def _lifespan(_app: FastAPI):
     config.validate_runtime_config()
     migrations.run_migrations()
     recovered = jobs_store.recover_interrupted_jobs()
+    scheduler.start()
     logger.info(
         "OrbitGuard startup complete",
         extra={"status": "ok", "error_type": f"recovered_jobs={recovered}"},
     )
-    yield
+    try:
+        yield
+    finally:
+        scheduler.stop()
 
 
 app = FastAPI(
@@ -760,3 +772,92 @@ def search_historical_conjunctions(
 @app.get("/api/history/compare", response_model=PairEvolutionResponse, dependencies=[Depends(require_api_key)])
 def compare_pair_assessments(norad_id_a: str, norad_id_b: str) -> PairEvolutionResponse:
     return history.get_pair_evolution(norad_id_a=norad_id_a, norad_id_b=norad_id_b)
+
+
+def _owner_scope(x_operator_scope: Optional[str] = Header(default="default", alias="X-Operator-Scope")) -> str:
+    scope = (x_operator_scope or "default").strip()
+    return scope[:64] if scope else "default"
+
+
+@app.get("/api/watchlists", response_model=List[WatchlistRecord], dependencies=[Depends(require_api_key)])
+def list_watchlists_endpoint(scope: str = Depends(_owner_scope)) -> List[WatchlistRecord]:
+    return monitoring.list_watchlists(owner_scope=scope)
+
+
+@app.post("/api/watchlists", response_model=WatchlistRecord, dependencies=[Depends(require_api_key)])
+def create_watchlist_endpoint(
+    req: WatchlistCreateRequest, scope: str = Depends(_owner_scope)
+) -> WatchlistRecord:
+    try:
+        return monitoring.create_watchlist(req, owner_scope=scope)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/watchlists/{watchlist_id}", response_model=WatchlistRecord, dependencies=[Depends(require_api_key)])
+def update_watchlist_endpoint(
+    watchlist_id: str, req: WatchlistUpdateRequest, scope: str = Depends(_owner_scope)
+) -> WatchlistRecord:
+    try:
+        updated = monitoring.update_watchlist(watchlist_id, req, owner_scope=scope)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Watchlist '{watchlist_id}' not found.")
+    return updated
+
+
+@app.delete("/api/watchlists/{watchlist_id}", dependencies=[Depends(require_api_key)])
+def delete_watchlist_endpoint(watchlist_id: str, scope: str = Depends(_owner_scope)) -> Dict[str, object]:
+    ok = monitoring.delete_watchlist(watchlist_id, owner_scope=scope)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Watchlist '{watchlist_id}' not found.")
+    return {"deleted": True, "watchlist_id": watchlist_id, "history_preserved": True}
+
+
+@app.post("/api/watchlists/{watchlist_id}/run", response_model=WatchlistScreeningResult, dependencies=[Depends(require_api_key)])
+def run_watchlist_now_endpoint(
+    watchlist_id: str, scope: str = Depends(_owner_scope)
+) -> WatchlistScreeningResult:
+    wl = monitoring.get_watchlist(watchlist_id, owner_scope=scope)
+    if wl is None:
+        raise HTTPException(status_code=404, detail=f"Watchlist '{watchlist_id}' not found.")
+    try:
+        return monitoring.run_watchlist_screening(wl)
+    except TLEFetchError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/alerts", response_model=List[MonitoringAlertRecord], dependencies=[Depends(require_api_key)])
+def list_alerts_endpoint(
+    watchlist_id: Optional[str] = None,
+    state: Optional[str] = None,
+    limit: int = 100,
+    scope: str = Depends(_owner_scope),
+) -> List[MonitoringAlertRecord]:
+    return monitoring.list_alerts(owner_scope=scope, watchlist_id=watchlist_id, state=state, limit=limit)
+
+
+@app.patch("/api/alerts/{alert_id}/state", response_model=MonitoringAlertRecord, dependencies=[Depends(require_api_key)])
+def update_alert_state_endpoint(
+    alert_id: str, req: AlertStateUpdateRequest, scope: str = Depends(_owner_scope)
+) -> MonitoringAlertRecord:
+    try:
+        updated = monitoring.update_alert_state(alert_id, req.state, owner_scope=scope, note=req.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Alert '{alert_id}' not found.")
+    return updated
+
+
+@app.get("/api/notifications", response_model=List[NotificationRecord], dependencies=[Depends(require_api_key)])
+def list_notifications_endpoint(
+    limit: int = 100, scope: str = Depends(_owner_scope)
+) -> List[NotificationRecord]:
+    return monitoring.list_notifications(owner_scope=scope, limit=limit)
+
+
+@app.get("/api/monitoring/scheduler-status", dependencies=[Depends(require_api_key)])
+def scheduler_status_endpoint() -> Dict[str, object]:
+    return scheduler.status()

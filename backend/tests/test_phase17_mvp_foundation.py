@@ -124,8 +124,8 @@ def test_sqlite_migrations_idempotent_and_preserve_legacy_data(tmp_path):
         )
 
     applied = migrations.run_migrations(db_file)
-    assert applied == [1, 2]
-    assert migrations.get_schema_version(db_file) == 2
+    assert applied == [1, 2, 3]
+    assert migrations.get_schema_version(db_file) == 3
     assert migrations.run_migrations(db_file) == []
 
     # Legacy row preserved
