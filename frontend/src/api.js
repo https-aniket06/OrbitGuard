@@ -403,3 +403,35 @@ export function updateAlertState(alertId, state, note = "") {
 export function listNotifications() {
   return request("/api/notifications", { timeoutMs: 15_000 });
 }
+
+export function getTelemetryStatus({ group = "stations", useSampleData = false } = {}, options = {}) {
+  const params = new URLSearchParams({
+    group,
+    use_sample_data: String(Boolean(useSampleData)),
+  });
+  return request(`/api/telemetry/status?${params.toString()}`, { timeoutMs: 10_000, ...options });
+}
+
+export function refreshTelemetry(
+  { group = "stations", useSampleData = false, forceRefresh = true } = {},
+  options = {},
+) {
+  const params = new URLSearchParams({
+    group,
+    use_sample_data: String(Boolean(useSampleData)),
+    force_refresh: String(Boolean(forceRefresh)),
+  });
+  return request(`/api/telemetry/refresh?${params.toString()}`, {
+    method: "POST",
+    timeoutMs: 25_000,
+    ...options,
+  });
+}
+
+export function getTelemetryCatalog({ group = "stations", useSampleData = false } = {}, options = {}) {
+  const params = new URLSearchParams({
+    group,
+    use_sample_data: String(Boolean(useSampleData)),
+  });
+  return request(`/api/telemetry/catalog?${params.toString()}`, { timeoutMs: 20_000, ...options });
+}

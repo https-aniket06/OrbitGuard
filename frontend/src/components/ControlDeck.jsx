@@ -1,10 +1,21 @@
 import { motion } from "framer-motion";
-import { Activity, ArrowUpRight, ChevronDown, Rocket, Zap } from "lucide-react";
+import { Activity, ArrowUpRight, ChevronDown, RefreshCw, Rocket, Zap } from "lucide-react";
 
 import Panel from "./Panel";
 import { CATALOG_GROUPS, STEP_OPTIONS } from "../constants";
 
-export default function ControlDeck({ controls, setControl, onRun, onCancel, isLoading, progress, health }) {
+export default function ControlDeck({
+  controls,
+  setControl,
+  onRun,
+  onCancel,
+  isLoading,
+  progress,
+  health,
+  telemetry,
+  telemetryRefreshing,
+  onRefreshTelemetry,
+}) {
   const { group, thresholdKm, windowHours, stepSeconds, useSampleData, forceRefresh } = controls;
   const activeGroup = CATALOG_GROUPS.find((g) => g.value === group);
   const sampleUnavailable = health.status === "ok" && health.sample_data_available === false;
@@ -162,8 +173,10 @@ export default function ControlDeck({ controls, setControl, onRun, onCancel, isL
 
       <Panel className="status-panel">
         <div className="status-panel-head">
-          <span className="section-kicker">NETWORK STATUS</span>
-          <span className={`nominal ${apiUp ? "" : "offline"}`}>{apiUp ? "NOMINAL" : "DEGRADED"}</span>
+          <span className="section-kicker">TELEMETRY & NETWORK</span>
+          <span className={`nominal ${apiUp && telemetry?.status !== "OFFLINE" && telemetry?.status !== "ERROR" ? "" : "offline"}`}>
+            {apiUp ? (telemetry?.status ?? "CHECKING") : "DISCONNECTED"}
+          </span>
         </div>
         <div className="status-bars">
           <span className={apiUp ? "" : "down"}>
@@ -173,12 +186,12 @@ export default function ControlDeck({ controls, setControl, onRun, onCancel, isL
             </i>
             <small>{apiUp ? health.version : "DOWN"}</small>
           </span>
-          <span className={health.sample_data_available ? "" : "down"}>
-            <b>SAMPLE DATA</b>
+          <span className={telemetry?.status === "OFFLINE" || telemetry?.status === "ERROR" || !apiUp ? "down" : ""}>
+            <b>TLE FEED ({telemetry?.record_count ?? 0})</b>
             <i>
               <em />
             </i>
-            <small>{health.sample_data_available ? "READY" : "MISSING"}</small>
+            <small>{telemetry?.status ?? "CHECKING"}</small>
           </span>
           <span className={isLoading ? "down" : ""}>
             <b>COLLISION ENGINE</b>
@@ -187,6 +200,30 @@ export default function ControlDeck({ controls, setControl, onRun, onCancel, isL
             </i>
             <small>{isLoading ? "BUSY" : "READY"}</small>
           </span>
+        </div>
+        <div style={{ marginTop: 10, fontSize: 11, opacity: 0.85, display: "flex", flexDirection: "column", gap: 6 }}>
+          <div>
+            Source: <b>{telemetry?.source ?? "—"}</b>
+            {telemetry?.last_successful_fetch ? ` · Updated ${telemetry.last_successful_fetch.slice(11, 19)}Z` : ""}
+            {telemetry?.freshness_seconds != null ? ` (${Math.round(telemetry.freshness_seconds / 60)}m ago)` : ""}
+          </div>
+          {telemetry?.error_message ? (
+            <div style={{ color: "#ff8c96" }} role="alert">
+              {telemetry.error_message}
+            </div>
+          ) : null}
+          {onRefreshTelemetry ? (
+            <button
+              type="button"
+              className="cancel-job-btn"
+              onClick={onRefreshTelemetry}
+              disabled={!apiUp || telemetryRefreshing || isLoading}
+              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+            >
+              <RefreshCw size={12} className={telemetryRefreshing ? "spin" : ""} />
+              {telemetryRefreshing ? "REFRESHING TELEMETRY..." : "REFRESH / RETRY TELEMETRY"}
+            </button>
+          ) : null}
         </div>
       </Panel>
     </aside>

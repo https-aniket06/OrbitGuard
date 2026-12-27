@@ -7,6 +7,8 @@ import {
   getHealth,
   getOrbitPositions,
   getScreeningJob,
+  getTelemetryStatus,
+  refreshTelemetry,
   startScreeningJob,
 } from "./api";
 import { exportCsvReport, exportPdfReport } from "./exportUtils";
@@ -116,6 +118,65 @@ export default function App() {
   const setControl = useCallback((key, value) => {
     setControls((current) => ({ ...current, [key]: value }));
   }, []);
+
+  /* ---------------- telemetry status polling ---------------- */
+  const [telemetry, setTelemetry] = useState(null);
+  const [telemetryRefreshing, setTelemetryRefreshing] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const pollTelemetry = async () => {
+      try {
+        const data = await getTelemetryStatus(
+          { group: controls.group, useSampleData: controls.useSampleData },
+          { signal: controller.signal },
+        );
+        if (!cancelled) setTelemetry(data);
+      } catch {
+        if (!cancelled) {
+          setTelemetry((prev) =>
+            prev
+              ? { ...prev, status: "OFFLINE", error_message: "Telemetry endpoint unreachable." }
+              : { status: "OFFLINE", source: "none", record_count: 0, error_message: "Telemetry endpoint unreachable." },
+          );
+        }
+      }
+    };
+
+    pollTelemetry();
+    const timer = setInterval(pollTelemetry, HEALTH_POLL_MS);
+    return () => {
+      cancelled = true;
+      controller.abort();
+      clearInterval(timer);
+    };
+  }, [controls.group, controls.useSampleData]);
+
+  const handleRefreshTelemetry = useCallback(async () => {
+    setTelemetryRefreshing(true);
+    try {
+      const resp = await refreshTelemetry({
+        group: controls.group,
+        useSampleData: controls.useSampleData,
+        forceRefresh: true,
+      });
+      if (resp?.telemetry) {
+        setTelemetry(resp.telemetry);
+        const st = resp.telemetry.status;
+        pushToast({
+          tone: st === "LIVE" || st === "SAMPLE" || st === "CACHED" ? "success" : "warn",
+          title: `TELEMETRY ${st}`,
+          message: resp.telemetry.error_message || `${resp.telemetry.record_count} TLE records ready (${resp.telemetry.source}).`,
+        });
+      }
+    } catch (error) {
+      pushToast({ tone: "error", title: "TELEMETRY REFRESH FAILED", message: error.message });
+    } finally {
+      setTelemetryRefreshing(false);
+    }
+  }, [controls.group, controls.useSampleData, pushToast]);
 
   /* ---------------- screening results ---------------- */
   const [result, setResult] = useState(null); // full ConjunctionResponse
@@ -321,6 +382,7 @@ export default function App() {
         utc={utc}
         events={events}
         useSampleData={controls.useSampleData}
+        telemetry={telemetry}
       />
 
       <div className="deck-layout">
@@ -369,7 +431,7 @@ export default function App() {
                   <Compass size={12} /> DEMO GUIDE
                 </button>
               </div>
-              <span className={effectiveMode === "SAMPLE" ? "mode-indicator sample" : "mode-indicator"}>
+              <span className={effectiveMode === "SAMPLE" || telemetry?.status === "STALE" || telemetry?.status === "OFFLINE" || telemetry?.status === "ERROR" ? "mode-indicator sample" : "mode-indicator"}>
                 <motion.i
                   className="telemetry-pulse"
                   animate={{
@@ -378,11 +440,20 @@ export default function App() {
                     backgroundColor:
                       effectiveMode === "SAMPLE"
                         ? ["#d7a33d", "#e5b85c", "#d7a33d"]
-                        : ["#74b49b", "#98d9d1", "#e54657"],
+                        : telemetry?.status === "LIVE"
+                          ? ["#74b49b", "#98d9d1", "#74b49b"]
+                          : ["#d7a33d", "#e54657", "#d7a33d"],
                   }}
                   transition={{ duration: 2, repeat: Infinity }}
                 />
-                <Radio size={13} /> {effectiveMode === "SAMPLE" ? "SAMPLE MODE" : "LIVE TELEMETRY"}
+                <Radio size={13} />{" "}
+                {effectiveMode === "SAMPLE"
+                  ? "SAMPLE MODE"
+                  : telemetry?.status === "LIVE"
+                    ? "LIVE TELEMETRY"
+                    : telemetry?.status
+                      ? `TELEMETRY: ${telemetry.status}`
+                      : "CHECKING TELEMETRY"}
               </span>
               <button onClick={exportReport} aria-label="Export screening report" title="Export screening report as JSON">
                 <Download size={15} />
@@ -513,6 +584,9 @@ export default function App() {
           isLoading={isLoading}
           progress={progress}
           health={health}
+          telemetry={telemetry}
+          telemetryRefreshing={telemetryRefreshing}
+          onRefreshTelemetry={handleRefreshTelemetry}
         />
       </div>
 
