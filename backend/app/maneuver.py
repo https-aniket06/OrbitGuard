@@ -665,6 +665,7 @@ def simulate_maneuver_trajectory(
         raise ValueError("Could not determine baseline closest approach.")
 
     tca_offset_s = baseline_ca.t_offset_seconds
+    clamped_to_start = req.lead_time_hours * 3600.0 > tca_offset_s
     burn_offset_s = max(0.0, tca_offset_s - req.lead_time_hours * 3600.0)
     burn_idx = int(np.argmin(np.abs(maneuver_obj.t_offsets - burn_offset_s)))
     actual_burn_s = float(maneuver_obj.t_offsets[burn_idx])
@@ -728,6 +729,24 @@ def simulate_maneuver_trajectory(
     base_sep = [round(float(np.linalg.norm(maneuver_obj.positions_km[i] - threat_obj.positions_km[i])), 3) for i in indices]
     post_sep = [round(float(np.linalg.norm(post_obj.positions_km[i] - threat_obj.positions_km[i])), 3) for i in indices]
 
+    orig_miss_r = round(baseline_ca.miss_distance_km, 3)
+    pred_miss_r = round(pred_miss, 3)
+    if pred_miss_r > orig_miss_r + 1e-3:
+        det_outcome = "DETERMINISTIC_SEPARATION_INCREASED (Not a probabilistic success guarantee)"
+    elif pred_miss_r < orig_miss_r - 1e-3:
+        det_outcome = "DETERMINISTIC_SEPARATION_WORSENED (Maneuver reduced miss distance)"
+    else:
+        det_outcome = "DETERMINISTIC_SEPARATION_NEGLIGIBLE_CHANGE"
+
+    sim_limitations = [
+        "Deterministic trajectory simulation only; Pc is UNAVAILABLE unless validated covariance or opt-in parametric sigma is supplied.",
+        "Differential atmospheric drag, attitude slewing, and secondary object maneuvering are not modeled.",
+    ]
+    if clamped_to_start:
+        sim_limitations.append(
+            f"Requested lead time ({req.lead_time_hours} h) exceeded time-to-TCA ({tca_offset_s/3600.0:.2f} h); burn epoch was clamped to assessment start (T+0.0 h)."
+        )
+
     return ManeuverSimulationResponse(
         maneuvering_object_name=maneuver_obj.record.name,
         maneuvering_norad_id=maneuver_obj.record.norad_id,
@@ -739,12 +758,13 @@ def simulate_maneuver_trajectory(
         estimated_propellant_kg=est_prop_kg,
         execution_time_iso=(propagation_start + timedelta(seconds=actual_burn_s)).isoformat(),
         execution_offset_hours=round(actual_burn_s / 3600.0, 3),
-        original_miss_distance_km=round(baseline_ca.miss_distance_km, 3),
-        predicted_miss_distance_km=round(pred_miss, 3),
+        original_miss_distance_km=orig_miss_r,
+        predicted_miss_distance_km=pred_miss_r,
         original_tca_iso=(propagation_start + timedelta(seconds=tca_offset_s)).isoformat(),
         post_tca_iso=(propagation_start + timedelta(seconds=post_tca_s)).isoformat(),
         original_pc=baseline_pc,
         post_maneuver_pc=post_pc,
+        deterministic_outcome=det_outcome,
         t_offsets_hours=t_hours,
         timestamps_iso=ts_iso,
         baseline_positions_km=base_pos,
@@ -753,8 +773,5 @@ def simulate_maneuver_trajectory(
         baseline_separations_km=base_sep,
         post_separations_km=post_sep,
         propagation_model="SGP4 baseline + Encke differential Cowell RK4 (two-body + J2)",
-        limitations=[
-            "Deterministic trajectory simulation only; Pc is UNAVAILABLE unless validated covariance or opt-in parametric sigma is supplied.",
-            "Differential atmospheric drag, attitude slewing, and secondary object maneuvering are not modeled.",
-        ],
+        limitations=sim_limitations,
     )

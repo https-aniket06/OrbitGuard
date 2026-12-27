@@ -342,6 +342,7 @@ class ManeuverSimulationResponse(BaseModel):
     post_tca_iso: str
     original_pc: Optional[float] = None
     post_maneuver_pc: Optional[float] = None
+    deterministic_outcome: str = "DETERMINISTIC_TRAJECTORY_COMPARISON"
     t_offsets_hours: List[float]
     timestamps_iso: List[str]
     baseline_positions_km: List[List[float]]

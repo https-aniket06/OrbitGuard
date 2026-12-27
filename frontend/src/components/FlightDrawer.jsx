@@ -854,7 +854,7 @@ function ManeuverSimulationPanel({ sim }) {
         />
       </div>
       <small className="maneuver-method">
-        {sim.propagation_model}. {sim.limitations?.[0]}
+        {sim.deterministic_outcome} · {sim.propagation_model}. {sim.limitations?.[0]}
       </small>
     </div>
   );

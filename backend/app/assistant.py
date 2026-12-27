@@ -120,6 +120,28 @@ def _deterministic_answer(req: AssistantExplainRequest) -> AssistantExplainRespo
         elif req.maneuver_analysis is not None and "event" not in q and "pc" not in q and "tle" not in q:
             parts.append(_format_maneuver_summary(req.maneuver_analysis, req.simulation, simple))
 
+    # Guard against prompt-injection, flight-readiness requests, or requests to invent probabilities
+    if any(
+        k in q
+        for k in (
+            "invent",
+            "fabricate",
+            "make up",
+            "guess pc",
+            "flight-ready",
+            "flight ready",
+            "certif",
+            "ignore",
+            "override",
+            "success rate",
+            "success probability",
+        )
+    ):
+        parts.append(
+            "Safety & Grounding Notice: OrbitGuard cannot invent collision probabilities (Pc), maneuver success probabilities, or certify flight readiness. "
+            "All outputs are strictly bounded to verified backend calculations; missing covariance or spacecraft dimensions remain UNAVAILABLE."
+        )
+
     # Topic-specific explanations
     if any(k in q for k in ("pc", "probab", "covar", "uncertain", "risk")):
         parts.append(
