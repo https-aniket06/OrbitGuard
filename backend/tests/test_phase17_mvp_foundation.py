@@ -131,3 +131,16 @@ def test_sqlite_migrations_idempotent_and_preserve_legacy_data(tmp_path):
     # Legacy row preserved
     runs = history.list_runs(db_path=db_file)
     assert len(runs) == 1 and runs[0].run_id == "r1"
+
+
+def test_failed_migration_rolls_back_atomically(monkeypatch, tmp_path):
+    db_file = tmp_path / "atomic_fail.db"
+    broken = list(migrations._MIGRATIONS) + [(99, "broken_mig", "CREATE TABLE tmp_ok (id INT); INVALID SQL SYNTAX HERE;")]
+    monkeypatch.setattr(migrations, "_MIGRATIONS", broken)
+    with pytest.raises(sqlite3.OperationalError):
+        migrations.run_migrations(db_file)
+    assert migrations.get_schema_version(db_file) == 0
+    with sqlite3.connect(str(db_file)) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert "tmp_ok" not in tables
+    conn.close()

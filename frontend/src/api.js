@@ -18,13 +18,22 @@ const DEFAULT_TIMEOUT_MS = 120_000;
 async function request(path, { timeoutMs = DEFAULT_TIMEOUT_MS, ...options } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const runtimeApiKey =
+    typeof window !== "undefined" && window.sessionStorage
+      ? window.sessionStorage.getItem("orbitguard_api_key") || ""
+      : "";
+  const headers = {
+    "Content-Type": "application/json",
+    ...(runtimeApiKey ? { "X-API-Key": runtimeApiKey } : {}),
+    ...(options.headers || {}),
+  };
 
   let response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
-      headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
       ...options,
+      headers,
+      signal: controller.signal,
     });
   } catch (error) {
     if (error.name === "AbortError") {

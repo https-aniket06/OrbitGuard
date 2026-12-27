@@ -8,6 +8,7 @@ data across upgrades.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -136,33 +137,35 @@ def _connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
 def run_migrations(db_path: Optional[Path] = None) -> List[int]:
     """Apply all pending SQLite schema migrations idempotently; return applied versions."""
     applied_now: List[int] = []
-    with _connect(db_path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                applied_at_iso TEXT NOT NULL
-            );
-            """
-        )
-        rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
-        existing = {int(r["version"]) for r in rows}
-
-        for version, name, sql in _MIGRATIONS:
-            if version in existing:
-                continue
-            conn.executescript(sql)
+    with closing(_connect(db_path)) as conn:
+        with conn:
             conn.execute(
-                "INSERT INTO schema_migrations (version, name, applied_at_iso) VALUES (?, ?, ?)",
-                (version, name, datetime.now(timezone.utc).isoformat()),
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at_iso TEXT NOT NULL
+                );
+                """
             )
-            applied_now.append(version)
+            rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
+            existing = {int(r["version"]) for r in rows}
+
+            for version, name, sql in _MIGRATIONS:
+                if version in existing:
+                    continue
+                for stmt in (s.strip() for s in sql.split(";") if s.strip()):
+                    conn.execute(stmt)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at_iso) VALUES (?, ?, ?)",
+                    (version, name, datetime.now(timezone.utc).isoformat()),
+                )
+                applied_now.append(version)
     return applied_now
 
 
 def get_schema_version(db_path: Optional[Path] = None) -> int:
-    with _connect(db_path) as conn:
+    with closing(_connect(db_path)) as conn:
         exists = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
         ).fetchone()

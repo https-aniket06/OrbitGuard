@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
@@ -35,7 +36,7 @@ def save_job(job: ScreeningJobStatus, db_path: Optional[Path] = None) -> None:
     now_iso = datetime.now(timezone.utc).isoformat()
     fin_iso = now_iso if job.status in ("COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED") else None
     result_json = job.result.model_dump_json() if job.result is not None else None
-    with _connect(db_path) as conn:
+    with closing(_connect(db_path)) as conn, conn:
         conn.execute(
             """
             INSERT INTO screening_jobs (
@@ -72,7 +73,7 @@ def save_job(job: ScreeningJobStatus, db_path: Optional[Path] = None) -> None:
 
 def get_job(job_id: str, db_path: Optional[Path] = None) -> Optional[ScreeningJobStatus]:
     _ensure_ready(db_path)
-    with _connect(db_path) as conn:
+    with closing(_connect(db_path)) as conn, conn:
         row = conn.execute(
             "SELECT * FROM screening_jobs WHERE job_id = ?",
             (job_id,),
@@ -103,7 +104,7 @@ def recover_interrupted_jobs(db_path: Optional[Path] = None) -> int:
     """
     _ensure_ready(db_path)
     now_iso = datetime.now(timezone.utc).isoformat()
-    with _connect(db_path) as conn:
+    with closing(_connect(db_path)) as conn, conn:
         cur = conn.execute(
             """
             UPDATE screening_jobs
@@ -122,7 +123,7 @@ def recover_interrupted_jobs(db_path: Optional[Path] = None) -> int:
 def cleanup_expired_jobs(ttl_seconds: float, max_retained: int, db_path: Optional[Path] = None) -> int:
     _ensure_ready(db_path)
     cutoff_iso = (datetime.now(timezone.utc) - timedelta(seconds=ttl_seconds)).isoformat()
-    with _connect(db_path) as conn:
+    with closing(_connect(db_path)) as conn, conn:
         cur = conn.execute(
             """
             DELETE FROM screening_jobs
