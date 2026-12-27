@@ -15,6 +15,7 @@ optimization for a v2, not a correctness requirement.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import combinations
@@ -66,15 +67,40 @@ def _refine_tca_golden_section(
     Returns (t_best, miss_km, rel_vel_kmps, r_a, v_a, r_b, v_b) or None if
     SGP4 evaluation is unavailable (e.g. synthetic dummy TLEs).
     """
-    def eval_dist(t_off: float):
-        sa = propagate_at_offset(a.record, start, t_off, satrec=sat_a)
-        sb = propagate_at_offset(b.record, start, t_off, satrec=sat_b)
-        if sa is None or sb is None:
-            return None
-        ra, va = sa
-        rb, vb = sb
-        dist = float(np.linalg.norm(ra - rb))
-        return dist, ra, va, rb, vb
+    if sat_a is not None and sat_b is not None:
+        from sgp4.api import jday
+
+        jd0, fr0 = jday(
+            start.year,
+            start.month,
+            start.day,
+            start.hour,
+            start.minute,
+            start.second + start.microsecond / 1e6,
+        )
+
+        def eval_dist(t_off: float):
+            fr = fr0 + float(t_off) / 86400.0
+            ea, ra, va = sat_a.sgp4(jd0, fr)
+            if ea != 0:
+                return None
+            eb, rb, vb = sat_b.sgp4(jd0, fr)
+            if eb != 0:
+                return None
+            dx = ra[0] - rb[0]
+            dy = ra[1] - rb[1]
+            dz = ra[2] - rb[2]
+            return math.sqrt(dx * dx + dy * dy + dz * dz), ra, va, rb, vb
+    else:
+        def eval_dist(t_off: float):
+            sa = propagate_at_offset(a.record, start, t_off, satrec=sat_a)
+            sb = propagate_at_offset(b.record, start, t_off, satrec=sat_b)
+            if sa is None or sb is None:
+                return None
+            ra, va = sa
+            rb, vb = sb
+            dist = float(np.linalg.norm(ra - rb))
+            return dist, ra, va, rb, vb
 
     # Quick probe to confirm both TLEs are valid SGP4 records
     mid = 0.5 * (t_low + t_high)
@@ -113,8 +139,12 @@ def _refine_tca_golden_section(
     dist, ra, va, rb, vb = best_res
     if dist > discrete_miss_km:
         return None
-    rel_vel = float(np.linalg.norm(va - vb))
-    return best_t, dist, rel_vel, ra, va, rb, vb
+    ra_arr = np.asarray(ra, dtype=np.float64)
+    va_arr = np.asarray(va, dtype=np.float64)
+    rb_arr = np.asarray(rb, dtype=np.float64)
+    vb_arr = np.asarray(vb, dtype=np.float64)
+    rel_vel = float(np.linalg.norm(va_arr - vb_arr))
+    return best_t, dist, rel_vel, ra_arr, va_arr, rb_arr, vb_arr
 
 
 def _find_local_minima_indices(distances: np.ndarray) -> List[int]:

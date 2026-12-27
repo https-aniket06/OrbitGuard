@@ -85,7 +85,7 @@ source .venv/bin/activate
 
 pip install -r requirements.txt
 
-# run the backend test suite (97 tests: 95 offline + 2 live/token-gated)
+# run the backend test suite (99 collected: 97 passed offline + 2 astropy/pyerfa-gated)
 pytest -v
 
 # start the FastAPI server
@@ -165,7 +165,7 @@ Runs the full pipeline and returns ranked risk events.
 }
 ```
 
-Response:
+Response (example `SAMPLE` mode output):
 
 ```json
 {
