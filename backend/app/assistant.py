@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import List, Optional
+import re
+from typing import List, Optional, Tuple
 
 import requests
 
@@ -170,6 +171,66 @@ def _deterministic_answer(req: AssistantExplainRequest) -> AssistantExplainRespo
     )
 
 
+def _extract_trusted_numbers(req: AssistantExplainRequest) -> Tuple[List[float], bool]:
+    """Collect verified numeric values from backend request objects and whether Pc is available."""
+    nums: List[float] = [0.0, 48.0, 70.0, 30.0, 100.0]
+    pc_available = False
+    if req.event is not None:
+        ev = req.event
+        nums.extend([ev.miss_distance_km, ev.relative_velocity_kmps, ev.time_to_closest_approach_hours, ev.risk_score])
+        if ev.probability is not None:
+            if ev.probability.collision_probability is not None:
+                nums.append(ev.probability.collision_probability)
+                pc_available = True
+            if ev.probability.combined_hard_body_radius_m is not None:
+                nums.append(ev.probability.combined_hard_body_radius_m)
+            if ev.probability.assumed_sigma_km is not None:
+                nums.append(ev.probability.assumed_sigma_km)
+        if ev.provenance is not None:
+            for val in (ev.provenance.tle_age_a_hours, ev.provenance.tle_age_b_hours, ev.provenance.max_tle_age_hours):
+                if val is not None:
+                    nums.append(val)
+    if req.provenance is not None and req.provenance.max_tle_age_hours is not None:
+        nums.append(req.provenance.max_tle_age_hours)
+    if req.maneuver_analysis is not None:
+        for c in req.maneuver_analysis.candidates:
+            nums.extend([c.delta_v_mps, c.lead_time_hours, c.original_miss_distance_km, c.predicted_miss_distance_km])
+            if c.estimated_propellant_kg is not None:
+                nums.append(c.estimated_propellant_kg)
+    if req.simulation is not None:
+        s = req.simulation
+        nums.extend([s.delta_v_mps, s.lead_time_hours, s.original_miss_distance_km, s.predicted_miss_distance_km])
+        if s.post_maneuver_pc is not None:
+            nums.append(s.post_maneuver_pc)
+            pc_available = True
+    return [float(x) for x in nums if x is not None], pc_available
+
+
+def _verify_llm_response(content: str, req: AssistantExplainRequest) -> Tuple[bool, Optional[str]]:
+    """
+    Validate external LLM output against trusted backend facts and safety rules.
+    Rejects fabricated Pc, flight-certification claims, or conflicting orbital numbers.
+    """
+    lower = content.lower()
+    if re.search(r"\b(flight[- ]certified|operationally[- ]certified)\b", lower):
+        return False, "prohibited certification claim"
+    if re.search(r"(?<!not\s)(?<!never\s)(?<!non-)\bflight[- ]ready\b", lower):
+        return False, "unqualified flight-ready claim"
+
+    trusted, pc_available = _extract_trusted_numbers(req)
+    if not pc_available:
+        if re.search(r"\b(?:pc|collision\s+probability)\s*(?:=|is|:|of|~|≈)\s*[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?%?", lower):
+            return False, "fabricated Pc when covariance is unavailable"
+
+    # Validate unit-bearing orbital numbers against trusted backend values
+    for m in re.finditer(r"(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)\s*(km/s|km|m/s|kg)\b", lower):
+        val = float(m.group(1))
+        if not any(abs(val - ref) <= max(0.05, 0.02 * abs(ref)) for ref in trusted):
+            return False, f"unsupported numeric claim '{m.group(0)}'"
+
+    return True, None
+
+
 def explain_with_assistant(req: AssistantExplainRequest) -> AssistantExplainResponse:
     """
     Generate a strictly grounded aerospace explanation. Uses an optional
@@ -213,7 +274,13 @@ def explain_with_assistant(req: AssistantExplainRequest) -> AssistantExplainResp
         )
         resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
+        ok, reason = _verify_llm_response(content, req)
         base = _deterministic_answer(req)
+        if not ok:
+            base.disclaimers.append(
+                f"External LLM output failed numeric/safety verification ({reason}) and was replaced with the deterministic grounded response."
+            )
+            return base
         base.answer = content
         base.used_external_llm = True
         return base

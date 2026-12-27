@@ -29,5 +29,5 @@ Consolidated from Phases 2–8 verification and benchmark suites.
 | **1000** | — | `393.936` | `147.282` | `4.331` | `142.951` | `204` | `40.79` |
 
 - `N=2000..14000`: **NOT VERIFIED** (`active.tle` contains `16,010` objects; full-catalog screening has not been benchmarked).
-- Phase 12 re-execution (`active.tle`, 12 h @ 60 s): `N=60` (`0.185 s` total, `2` events), `N=120` (`0.396 s` total, `3` events), `N=250` (`1.160 s` AABB / `1.511 s` spatial hash, `5` events; identical pairs/TCAs).
-- Live CelesTrak (`HTTP 403` in offline sandbox) and ESA DISCOS (`ORBITGUARD_DISCOS_TOKEN` unset): **BLOCKED** (`66 passed, 2 skipped` in Phase 12 `pytest`).
+- Final hardening benchmark (`active.tle`, 12 h @ 60 s, `tracemalloc`): `N=60` (`0.704s` AABB / `0.119s` hash, `2` events), `N=150` (`2.146s` / `0.720s`, `3` events), `N=250` (`5.019s` / `1.316s`, `5` events), `N=500` (`23.309s` / `4.662s`, `30` events), `N=1000` (`111.997s` / `18.880s`, `204` identical events, `42.67 MB`).
+- Live CelesTrak (`HTTP 403` in offline sandbox), ESA DISCOS (`ORBITGUARD_DISCOS_TOKEN` unset), and `astropy`/`pyerfa` external frame vectors (not installed offline): **BLOCKED / UNVERIFIED** (`87 passed, 2 skipped` in `pytest`).

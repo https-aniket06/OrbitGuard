@@ -9,7 +9,8 @@
 4. **Inertial EOP Scope**: `TEME <-> J2000 <-> GCRF` precession/nutation uses `TT = UTC + 69.184s`; `UT1-UTC` & polar motion apply to Earth-fixed (`ITRF <-> TEME`) rotations when `ORBITGUARD_EOP_PATH` is configured.
 5. **Catalog Cap & Scalability**: `MAX_OBJECTS_PER_RUN = 60` protects interactive endpoints; `N=1000` takes `147.3 s` (Phase 8). Padded 3D spatial-temporal voxel hashing (`_generate_spatial_hash_candidates`) is implemented and equivalence-verified up to `N=250`, but defaults to `False` in `find_conjunctions()` and `N=14,000` remains unverified.
 6. **External Network Verification**: Live CelesTrak (`HTTP 403` in offline sandbox), ESA DISCOSweb (`ORBITGUARD_DISCOS_TOKEN` unset), and live IERS EOP retrieval remain unverified offline.
-7. **External LLM Path**: When `ORBITGUARD_LLM_API_KEY` is configured, external LLM responses are not post-validated against backend JSON (default deterministic mode is strictly grounded).
+7. **External LLM Path**: `_verify_llm_response` (`assistant.py`) validates unit-bearing numbers, `Pc`, and certification claims against backend JSON using mocked-provider interface tests; live external LLM provider verification remains untested without `ORBITGUARD_LLM_API_KEY`.
+8. **External Frame Reference**: `astropy`/`pyerfa` are not installed in this offline environment; `frames.py` lacks external SOFA/ERFA vector comparison.
 
 ## 2. Recommended Future Research Directions
 1. **Live External Verification**: Run live CelesTrak, ESA DISCOSweb, and IERS EOP tests in a networked environment.
