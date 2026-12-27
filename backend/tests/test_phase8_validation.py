@@ -106,7 +106,10 @@ CN_N = 10000.0 [m**2]
 
 
 def test_satrec_cache_matches_uncached_propagation_and_refinement():
-    recs = tle_fetcher._parse_tle_text(open("orbitguard/backend/data/cache/active.tle").read())[:30]
+    from pathlib import Path
+    cache_p = Path(__file__).resolve().parents[1] / "data" / "cache" / "active.tle"
+    tle_p = cache_p if cache_p.exists() else Path(__file__).resolve().parent / "fixtures" / "active_sample_250.tle"
+    recs = tle_fetcher._parse_tle_text(tle_p.read_text())[:30]
     start = tle_fetcher.parse_tle_epoch(recs[0].line1)
     assert start is not None
     prop = propagate_all(recs, start=start, window_hours=12.0, step_seconds=60.0)

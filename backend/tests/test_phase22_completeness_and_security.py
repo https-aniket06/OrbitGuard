@@ -14,7 +14,10 @@ from app.models import ConjunctionEvent, EventProvenance, WatchlistCreateRequest
 
 
 def test_ckdtree_spatial_screening_matches_bruteforce_at_n250():
-    recs = tle_fetcher._parse_tle_text(open("orbitguard/backend/data/cache/active.tle").read())[:250]
+    from pathlib import Path
+    cache_p = Path(__file__).resolve().parents[1] / "data" / "cache" / "active.tle"
+    tle_p = cache_p if cache_p.exists() else Path(__file__).resolve().parent / "fixtures" / "active_sample_250.tle"
+    recs = tle_fetcher._parse_tle_text(tle_p.read_text())[:250]
     start = tle_fetcher.parse_tle_epoch(recs[0].line1)
     assert start is not None
     prop = propagator.propagate_all(recs, start=start, window_hours=6.0, step_seconds=60.0)

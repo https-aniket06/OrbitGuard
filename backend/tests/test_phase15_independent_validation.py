@@ -53,7 +53,10 @@ def test_vallado_00005_sgp4_and_iss_dop853_short_arc():
 
 
 def test_screening_pruning_and_tca_vs_brent():
-    recs = tle_fetcher._parse_tle_text(open("orbitguard/backend/data/cache/active.tle").read())[:150]
+    from pathlib import Path
+    cache_p = Path(__file__).resolve().parents[1] / "data" / "cache" / "active.tle"
+    tle_p = cache_p if cache_p.exists() else Path(__file__).resolve().parent / "fixtures" / "active_sample_250.tle"
+    recs = tle_fetcher._parse_tle_text(tle_p.read_text())[:150]
     start = tle_fetcher.parse_tle_epoch(recs[0].line1)
     assert start is not None
     prop = propagator.propagate_all(recs, start=start, window_hours=12.0, step_seconds=60.0)

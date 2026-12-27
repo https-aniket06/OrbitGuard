@@ -37,7 +37,10 @@ def test_celestrak_rate_limit_and_timeout_raise_without_sample_fallback(monkeypa
 
 
 def test_spatial_voxel_hashing_matches_unfiltered_on_200_real_objects():
-    recs = tle_fetcher._parse_tle_text(open("orbitguard/backend/data/cache/active.tle").read())[:200]
+    from pathlib import Path
+    cache_p = Path(__file__).resolve().parents[1] / "data" / "cache" / "active.tle"
+    tle_p = cache_p if cache_p.exists() else Path(__file__).resolve().parent / "fixtures" / "active_sample_250.tle"
+    recs = tle_fetcher._parse_tle_text(tle_p.read_text())[:200]
     start = tle_fetcher.parse_tle_epoch(recs[0].line1)
     assert start is not None
     prop = propagate_all(recs, start=start, window_hours=6.0, step_seconds=60.0)

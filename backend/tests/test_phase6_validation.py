@@ -84,7 +84,10 @@ def test_eop_loading_and_coverage_validation(tmp_path):
 
 
 def test_optimized_screening_matches_unfiltered_reference_on_real_tles():
-    recs = tle_fetcher._parse_tle_text(open("orbitguard/backend/data/cache/active.tle").read())[:40]
+    from pathlib import Path
+    cache_p = Path(__file__).resolve().parents[1] / "data" / "cache" / "active.tle"
+    tle_p = cache_p if cache_p.exists() else Path(__file__).resolve().parent / "fixtures" / "active_sample_250.tle"
+    recs = tle_fetcher._parse_tle_text(tle_p.read_text())[:40]
     start = tle_fetcher.parse_tle_epoch(recs[0].line1)
     assert start is not None
     prop = propagate_all(recs, start=start, window_hours=12.0, step_seconds=60.0)
@@ -161,7 +164,10 @@ def test_stm_linearization_accuracy_and_breakdown():
 
 
 def test_cancellation_during_conjunction_screening():
-    recs = tle_fetcher._parse_tle_text(open("orbitguard/backend/data/cache/active.tle").read())[:30]
+    from pathlib import Path
+    cache_p = Path(__file__).resolve().parents[1] / "data" / "cache" / "active.tle"
+    tle_p = cache_p if cache_p.exists() else Path(__file__).resolve().parent / "fixtures" / "active_sample_250.tle"
+    recs = tle_fetcher._parse_tle_text(tle_p.read_text())[:30]
     start = tle_fetcher.parse_tle_epoch(recs[0].line1)
     prop = propagate_all(recs, start=start, window_hours=6.0, step_seconds=60.0)
     ev = threading.Event()
