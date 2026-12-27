@@ -267,6 +267,25 @@ export default function MonitoringPanel({ useSampleDataDefault = false, pushToas
             ))}
           </div>
         )}
+        {notifications.length > 0 ? (
+          <div style={{ marginTop: 14 }}>
+            <p className="section-kicker" style={{ marginBottom: 8 }}>NOTIFICATION LOG ({notifications.length})</p>
+            <div className="alert-list">
+              {notifications.slice(0, 10).map((nt) => (
+                <div key={nt.notification_id} className="alert-card">
+                  <div className="watchlist-card-top">
+                    <div>
+                      <b>{nt.channel}</b>
+                      <span className="wl-status">{nt.status}</span>
+                    </div>
+                    <span className="watchlist-meta">{isoStamp(nt.created_at_iso)}</span>
+                  </div>
+                  <div className="watchlist-meta">{nt.message}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
       </Panel>
     </div>
   );

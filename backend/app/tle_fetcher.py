@@ -254,20 +254,49 @@ def load_sample() -> List[TLERecord]:
     return _parse_tle_text(text, retrieved_at_iso=mtime_iso, source="sample_file")
 
 
+def load_snapshot() -> List[TLERecord]:
+    """Load the bundled real CelesTrak TLE snapshot for offline demos."""
+    if not config.SNAPSHOT_TLE_FILE.exists():
+        raise TLEFetchError(f"Snapshot TLE file not found at {config.SNAPSHOT_TLE_FILE}")
+    mtime_iso = datetime.fromtimestamp(
+        config.SNAPSHOT_TLE_FILE.stat().st_mtime, tz=timezone.utc
+    ).isoformat()
+    text = config.SNAPSHOT_TLE_FILE.read_text(encoding="utf-8", errors="replace")
+    return _parse_tle_text(
+        text,
+        retrieved_at_iso=mtime_iso,
+        source=f"celestrak_snapshot_{config.SNAPSHOT_DATE}",
+    )
+
+
 def get_tles_with_provenance(
     group: str = config.DEFAULT_GROUP,
     use_sample_data: bool = False,
     force_refresh: bool = False,
+    use_snapshot_data: bool = False,
 ) -> Tuple[List[TLERecord], DataProvenance]:
     """
     Main entry point used by the API layer, returning both TLE records and
     strict data provenance metadata.
 
-    Strict LIVE vs SAMPLE isolation:
-      - use_sample_data=True  -> bundled sample file ONLY (mode="SAMPLE")
-      - use_sample_data=False -> fresh cache or live CelesTrak fetch (mode="LIVE").
-        NEVER silently falls back to sample data if a live fetch fails.
+    Strict LIVE vs SNAPSHOT vs SAMPLE isolation:
+      - use_snapshot_data=True -> bundled real CelesTrak snapshot ONLY (mode="SNAPSHOT")
+      - use_sample_data=True   -> bundled sample file ONLY (mode="SAMPLE")
+      - both False             -> fresh cache or live CelesTrak fetch (mode="LIVE").
+        NEVER silently falls back to sample/snapshot data if a live fetch fails.
     """
+    if use_snapshot_data:
+        records = load_snapshot()
+        retrieved_iso = records[0].retrieved_at_iso if records else datetime.now(timezone.utc).isoformat()
+        return records, DataProvenance(
+            mode="SNAPSHOT",
+            data_source=f"celestrak_snapshot_{config.SNAPSHOT_DATE}",
+            retrieved_at_iso=retrieved_iso or datetime.now(timezone.utc).isoformat(),
+            notes=[
+                f"SNAPSHOT MODE ACTIVE: Using bundled real CelesTrak TLE snapshot from {config.SNAPSHOT_DATE} (stations + COSMOS 2251 debris, 60 objects) for offline demonstration."
+            ],
+        )
+
     if use_sample_data:
         records = load_sample()
         retrieved_iso = records[0].retrieved_at_iso if records else datetime.now(timezone.utc).isoformat()
@@ -525,9 +554,39 @@ def _save_telemetry_state(
 def get_telemetry_status(
     group: str = config.DEFAULT_GROUP,
     use_sample_data: bool = False,
+    use_snapshot_data: bool = False,
 ) -> TelemetryStatusResponse:
     """Return current telemetry connection, freshness, and error state without forcing network I/O."""
     sample_ok = config.SAMPLE_TLE_FILE.exists()
+    snapshot_ok = config.SNAPSHOT_TLE_FILE.exists()
+    if use_snapshot_data:
+        try:
+            recs = load_snapshot()
+            fetched = recs[0].retrieved_at_iso if recs else None
+            return TelemetryStatusResponse(
+                group=group,
+                source=f"celestrak_snapshot_{config.SNAPSHOT_DATE}",
+                status="SNAPSHOT",
+                fetched_at=fetched,
+                last_successful_fetch=fetched,
+                record_count=len(recs),
+                freshness_seconds=0.0,
+                sample_data_available=sample_ok,
+                snapshot_data_available=snapshot_ok,
+                snapshot_date=config.SNAPSHOT_DATE,
+            )
+        except TLEFetchError as exc:
+            return TelemetryStatusResponse(
+                group=group,
+                source=f"celestrak_snapshot_{config.SNAPSHOT_DATE}",
+                status="ERROR",
+                record_count=0,
+                error_code="SNAPSHOT_UNAVAILABLE",
+                error_message=str(exc),
+                sample_data_available=sample_ok,
+                snapshot_data_available=False,
+                snapshot_date=config.SNAPSHOT_DATE,
+            )
     if use_sample_data:
         try:
             recs = load_sample()
@@ -541,6 +600,8 @@ def get_telemetry_status(
                 record_count=len(recs),
                 freshness_seconds=0.0,
                 sample_data_available=sample_ok,
+                snapshot_data_available=snapshot_ok,
+                snapshot_date=config.SNAPSHOT_DATE,
             )
         except TLEFetchError as exc:
             return TelemetryStatusResponse(
@@ -624,6 +685,7 @@ def refresh_telemetry(
     group: str = config.DEFAULT_GROUP,
     use_sample_data: bool = False,
     force_refresh: bool = True,
+    use_snapshot_data: bool = False,
 ) -> Tuple[List[TLERecord], TelemetryStatusResponse]:
     """Attempt a telemetry refresh and return records + structured TelemetryStatusResponse."""
     try:
@@ -631,8 +693,13 @@ def refresh_telemetry(
             group=group,
             use_sample_data=use_sample_data,
             force_refresh=force_refresh,
+            use_snapshot_data=use_snapshot_data,
         )
-        status_resp = get_telemetry_status(group=group, use_sample_data=use_sample_data)
+        status_resp = get_telemetry_status(
+            group=group,
+            use_sample_data=use_sample_data,
+            use_snapshot_data=use_snapshot_data,
+        )
         if prov.data_source == "celestrak_live":
             status_resp.status = "LIVE"
             status_resp.source = "celestrak_live"
@@ -647,11 +714,13 @@ def get_tles(
     group: str = config.DEFAULT_GROUP,
     use_sample_data: bool = False,
     force_refresh: bool = False,
+    use_snapshot_data: bool = False,
 ) -> List[TLERecord]:
     """Backward-compatible wrapper returning only the TLE records."""
     records, _ = get_tles_with_provenance(
         group=group,
         use_sample_data=use_sample_data,
         force_refresh=force_refresh,
+        use_snapshot_data=use_snapshot_data,
     )
     return records
