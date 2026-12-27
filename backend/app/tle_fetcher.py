@@ -105,15 +105,32 @@ def _cache_is_fresh(path: Path) -> bool:
 
 
 def fetch_live(group: str) -> List[TLERecord]:
-    """Fetch fresh TLE data from CelesTrak for the given group."""
+    """Fetch fresh TLE data from CelesTrak for the given group with transient retry."""
     url = config.CELESTRAK_URL_TEMPLATE.format(group=group)
-    response = requests.get(url, timeout=15)
-    response.raise_for_status()
-    retrieved_iso = datetime.now(timezone.utc).isoformat()
-    records = _parse_tle_text(response.text, retrieved_at_iso=retrieved_iso, source="celestrak_live")
-    if not records:
-        raise TLEFetchError(f"CelesTrak returned no usable TLE records for '{group}'")
-    return records
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            response = requests.get(url, timeout=15)
+            if response.status_code == 429:
+                raise TLEFetchError(f"CelesTrak rate limit (HTTP 429) for '{group}'.")
+            response.raise_for_status()
+            retrieved_iso = datetime.now(timezone.utc).isoformat()
+            records = _parse_tle_text(
+                response.text, retrieved_at_iso=retrieved_iso, source="celestrak_live"
+            )
+            if not records:
+                raise TLEFetchError(
+                    f"CelesTrak returned no usable TLE records for '{group}'"
+                )
+            return records
+        except requests.Timeout as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.5)
+                continue
+        except requests.RequestException as exc:
+            raise TLEFetchError(f"CelesTrak request failed for '{group}': {exc}") from exc
+    raise TLEFetchError(f"CelesTrak request timed out for '{group}': {last_exc}")
 
 
 def load_sample() -> List[TLERecord]:

@@ -25,12 +25,14 @@ import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from . import config, dimensions, history
+from . import assistant, config, dimensions, history
 from .cdm_parser import CDMParseError, parse_and_evaluate_cdm
 from .conjunction import find_conjunctions
 from .dimensions import SpacecraftDimension
-from .maneuver import analyze_avoidance_maneuvers
+from .maneuver import analyze_avoidance_maneuvers, simulate_maneuver_trajectory
 from .models import (
+    AssistantExplainRequest,
+    AssistantExplainResponse,
     CDMEvaluationRequest,
     CDMEvaluationResponse,
     ConjunctionEvent,
@@ -43,6 +45,8 @@ from .models import (
     HistoricalRunSummary,
     ManeuverAnalysisRequest,
     ManeuverAnalysisResponse,
+    ManeuverSimulationRequest,
+    ManeuverSimulationResponse,
     PairEvolutionResponse,
     ProbabilityAssessment,
     ProbabilityEvaluationRequest,
@@ -609,6 +613,43 @@ def analyze_maneuvers(req: ManeuverAnalysisRequest) -> ManeuverAnalysisResponse:
 
     history.save_maneuver_analysis(analysis, norad_id_a=req.norad_id_a, norad_id_b=req.norad_id_b)
     return analysis
+
+
+@app.post("/api/maneuvers/simulate", response_model=ManeuverSimulationResponse)
+def simulate_maneuver(req: ManeuverSimulationRequest) -> ManeuverSimulationResponse:
+    start = datetime.now(timezone.utc)
+    if req.run_id:
+        run_detail = history.get_run_detail(req.run_id)
+        if run_detail is None:
+            raise HTTPException(status_code=404, detail=f"Historical run '{req.run_id}' not found.")
+        records = history.get_run_tles(req.run_id)
+        start = datetime.fromisoformat(run_detail.summary.generated_at_iso)
+    else:
+        try:
+            records, _ = get_tles_with_provenance(
+                group=req.group,
+                use_sample_data=req.use_sample_data,
+                force_refresh=False,
+            )
+        except TLEFetchError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        records = records[: config.MAX_OBJECTS_PER_RUN]
+
+    propagated = propagate_all(
+        records,
+        start=start,
+        window_hours=req.window_hours,
+        step_seconds=req.step_seconds,
+    )
+    try:
+        return simulate_maneuver_trajectory(req, propagated, propagation_start=start)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/assistant/explain", response_model=AssistantExplainResponse)
+def explain_with_ai_assistant(req: AssistantExplainRequest) -> AssistantExplainResponse:
+    return assistant.explain_with_assistant(req)
 
 
 @app.get("/api/history/runs", response_model=List[HistoricalRunSummary])

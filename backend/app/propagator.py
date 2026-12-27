@@ -50,22 +50,22 @@ def propagate_object(
     times = _time_grid(start, window_hours, step_seconds)
     n = len(times)
 
-    positions = np.empty((n, 3), dtype=np.float64)
-    velocities = np.empty((n, 3), dtype=np.float64)
-    t_offsets = np.empty((n,), dtype=np.float64)
+    jd_arr = np.empty((n,), dtype=np.float64)
+    fr_arr = np.empty((n,), dtype=np.float64)
+    t_offsets = np.arange(n, dtype=np.float64) * float(step_seconds)
 
     for i, t in enumerate(times):
-        jd, fr = jday(t.year, t.month, t.day, t.hour, t.minute, t.second + t.microsecond / 1e6)
-        error_code, position, velocity = satellite.sgp4(jd, fr)
-        if error_code != 0:
-            # SGP4 failed for this timestep (e.g. decayed orbit) - mark as NaN
-            # so downstream conjunction screening can skip it cleanly.
-            positions[i] = np.nan
-            velocities[i] = np.nan
-        else:
-            positions[i] = position
-            velocities[i] = velocity
-        t_offsets[i] = (t - start).total_seconds()
+        jd_arr[i], fr_arr[i] = jday(
+            t.year, t.month, t.day, t.hour, t.minute, t.second + t.microsecond / 1e6
+        )
+
+    errors, positions, velocities = satellite.sgp4_array(jd_arr, fr_arr)
+    positions = np.asarray(positions, dtype=np.float64)
+    velocities = np.asarray(velocities, dtype=np.float64)
+    bad = np.asarray(errors) != 0
+    if np.any(bad):
+        positions[bad] = np.nan
+        velocities[bad] = np.nan
 
     return PropagatedObject(
         record=record,
@@ -75,20 +75,28 @@ def propagate_object(
     )
 
 
+def build_satrec(record: TLERecord):
+    """Parse a TLE record into an initialized sgp4.api.Satrec instance."""
+    from sgp4.api import Satrec
+
+    return Satrec.twoline2rv(record.line1, record.line2)
+
+
 def propagate_at_offset(
     record: TLERecord,
     start: datetime,
     t_offset_seconds: float,
+    satrec=None,
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """
     Evaluate SGP4 position (km) and velocity (km/s) in TEME frame at an
-    arbitrary continuous time offset from `start`. Returns None if SGP4 fails
-    or the TLE is invalid.
+    arbitrary continuous time offset from `start`. Accepts an optional
+    pre-built `satrec` to avoid repeated TLE parsing during TCA refinement.
     """
     try:
-        from sgp4.api import Satrec, jday
+        from sgp4.api import jday
 
-        satellite = Satrec.twoline2rv(record.line1, record.line2)
+        satellite = satrec if satrec is not None else build_satrec(record)
         t = start + timedelta(seconds=float(t_offset_seconds))
         jd, fr = jday(
             t.year, t.month, t.day, t.hour, t.minute, t.second + t.microsecond / 1e6

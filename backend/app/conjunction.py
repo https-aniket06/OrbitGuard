@@ -23,7 +23,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from . import config
-from .propagator import PropagatedObject, propagate_at_offset
+from .propagator import PropagatedObject, build_satrec, propagate_at_offset
 
 
 @dataclass
@@ -56,6 +56,8 @@ def _refine_tca_golden_section(
     t_high: float,
     discrete_miss_km: float,
     iterations: int = 28,
+    sat_a=None,
+    sat_b=None,
 ) -> Optional[Tuple[float, float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """
     Refine TCA and miss distance on [t_low, t_high] using Golden-Section
@@ -65,8 +67,8 @@ def _refine_tca_golden_section(
     SGP4 evaluation is unavailable (e.g. synthetic dummy TLEs).
     """
     def eval_dist(t_off: float):
-        sa = propagate_at_offset(a.record, start, t_off)
-        sb = propagate_at_offset(b.record, start, t_off)
+        sa = propagate_at_offset(a.record, start, t_off, satrec=sat_a)
+        sb = propagate_at_offset(b.record, start, t_off, satrec=sat_b)
         if sa is None or sb is None:
             return None
         ra, va = sa
@@ -158,6 +160,8 @@ def _closest_approach(
     propagation_start: Optional[datetime] = None,
     refine: bool = True,
     threshold_km: Optional[float] = None,
+    sat_a=None,
+    sat_b=None,
 ) -> RawConjunction | None:
     """
     Find the closest approach between two propagated objects, refining all
@@ -172,13 +176,13 @@ def _closest_approach(
         return None
 
     delta_pos = a.positions_km - b.positions_km  # (n, 3)
-    distances = np.linalg.norm(delta_pos, axis=1)  # (n,)
+    sq_distances = np.einsum("ij,ij->i", delta_pos, delta_pos)
 
-    if np.all(np.isnan(distances)):
+    if np.all(np.isnan(sq_distances)):
         return None
 
-    min_idx = int(np.nanargmin(distances))
-    miss_distance = float(distances[min_idx])
+    min_idx = int(np.nanargmin(sq_distances))
+    miss_distance = float(np.sqrt(sq_distances[min_idx]))
     t_best = float(a.t_offsets[min_idx])
 
     r_a = a.positions_km[min_idx]
@@ -190,7 +194,8 @@ def _closest_approach(
     method = "DISCRETE_GRID"
 
     dt_step = float(np.median(np.diff(a.t_offsets))) if len(a.t_offsets) > 1 else 60.0
-    substep_reach_km = max(50.0, 25.0 * dt_step)
+    # Half-step triangle-inequality bound: max Earth-bound closing speed <= 24 km/s -> 0.5 * 24 * dt = 12 * dt
+    substep_reach_km = max(50.0, 12.0 * dt_step)
     needs_refinement = (
         refine
         and propagation_start is not None
@@ -199,8 +204,9 @@ def _closest_approach(
     )
 
     if needs_refinement:
+        distances = np.sqrt(sq_distances)
         local_indices = _find_local_minima_indices(distances)
-        reach_margin_km = max(50.0, 16.0 * dt_step)
+        reach_margin_km = max(50.0, 12.0 * dt_step)
         plausible = [
             idx for idx in local_indices if float(distances[idx]) <= miss_distance + reach_margin_km
         ][:12]
@@ -211,7 +217,7 @@ def _closest_approach(
             if t_high <= t_low:
                 continue
             refined = _refine_tca_golden_section(
-                a, b, propagation_start, t_low, t_high, miss_distance
+                a, b, propagation_start, t_low, t_high, miss_distance, sat_a=sat_a, sat_b=sat_b
             )
             if refined is not None:
                 cand_t, cand_dist, cand_vel, cand_ra, cand_va, cand_rb, cand_vb = refined
@@ -243,6 +249,84 @@ def _closest_approach(
 MIN_MEANINGFUL_DISTANCE_KM = config.MIN_MEANINGFUL_DISTANCE_KM  # below this, treat as "same physical object" not a real conjunction
 
 
+def _generate_spatial_hash_candidates(
+    obj_list: List[PropagatedObject],
+    threshold_km: float,
+    refine_tca: bool,
+    cancel_event=None,
+) -> List[Tuple[int, int]]:
+    """
+    Exact padded 3D spatial-temporal voxel hashing for large catalogs (N >= 150).
+
+    Divides 3D TEME space at each timestep into cubic voxels of side
+    `cell_size = threshold_km + substep_reach_km`. By the triangle inequality,
+    any pair whose true (possibly sub-step) miss distance is <= `threshold_km`
+    must occupy the same or an adjacent (|dx|,|dy|,|dz| <= 1) voxel at the
+    nearest discrete sample, guaranteeing zero false negatives under the
+    `substep_reach_km` closing-speed bound.
+    """
+    n_objs = len(obj_list)
+    if n_objs < 2:
+        return []
+    t_offsets = obj_list[0].t_offsets
+    n_steps = len(t_offsets)
+    dt_step = float(np.median(np.diff(t_offsets))) if n_steps > 1 else 60.0
+    substep_reach_km = max(50.0, 12.0 * dt_step) if refine_tca else 0.0
+    cell_size = max(1.0, float(threshold_km) + substep_reach_km)
+
+    # Stack valid positions into (N, n_steps, 3)
+    pos_stack = np.stack([o.positions_km for o in obj_list], axis=0)
+    candidate_pairs: set[Tuple[int, int]] = set()
+    neighbor_offsets = [
+        (dx, dy, dz)
+        for dx in (-1, 0, 1)
+        for dy in (-1, 0, 1)
+        for dz in (-1, 0, 1)
+    ]
+
+    for t_idx in range(n_steps):
+        if cancel_event is not None and (t_idx & 31) == 0 and cancel_event.is_set():
+            raise RuntimeError("Screening job cancelled during spatial voxel hashing.")
+        pts = pos_stack[:, t_idx, :]
+        valid_mask = np.all(np.isfinite(pts), axis=1)
+        valid_indices = np.flatnonzero(valid_mask)
+        if len(valid_indices) < 2:
+            continue
+
+        cells = np.floor(pts[valid_indices] / cell_size).astype(np.int64)
+        grid: Dict[Tuple[int, int, int], List[int]] = {}
+        for pos_i, obj_idx in enumerate(valid_indices):
+            key = (int(cells[pos_i, 0]), int(cells[pos_i, 1]), int(cells[pos_i, 2]))
+            bucket = grid.get(key)
+            if bucket is None:
+                grid[key] = [int(obj_idx)]
+            else:
+                bucket.append(int(obj_idx))
+
+        for (cx, cy, cz), members in grid.items():
+            # Pairs within the same cell
+            m_len = len(members)
+            if m_len > 1:
+                for a_pos in range(m_len):
+                    ia = members[a_pos]
+                    for b_pos in range(a_pos + 1, m_len):
+                        ib = members[b_pos]
+                        candidate_pairs.add((ia, ib) if ia < ib else (ib, ia))
+            # Pairs with neighboring cells (only check half-space or deduplicate via ordered pair)
+            for dx, dy, dz in neighbor_offsets:
+                if dx == 0 and dy == 0 and dz == 0:
+                    continue
+                nb = grid.get((cx + dx, cy + dy, cz + dz))
+                if not nb:
+                    continue
+                for ia in members:
+                    for ib in nb:
+                        if ia < ib:
+                            candidate_pairs.add((ia, ib))
+
+    return sorted(candidate_pairs)
+
+
 def find_conjunctions(
     propagated: Dict[str, PropagatedObject],
     threshold_km: float,
@@ -250,6 +334,7 @@ def find_conjunctions(
     refine_tca: bool = True,
     use_radial_prefilter: bool = True,
     cancel_event=None,
+    use_spatial_hash: bool = False,
 ) -> List[RawConjunction]:
     """
     Screen every object pair and return the ones whose closest approach
@@ -257,12 +342,15 @@ def find_conjunctions(
     sorted by miss distance (closest first).
 
     Uses an exact radial-band (perigee/apogee envelope) pre-filter plus 3D
-    AABB bounding-box pruning and candidate-only SGP4 sub-step refinement.
+    AABB bounding-box pruning, spatial-temporal voxel hashing for N >= 150,
+    and candidate-only SGP4 sub-step refinement.
     """
+    obj_list = list(propagated.values())
     radial_bounds: Dict[str, Tuple[float, float]] = {}
     aabb_bounds: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
     if use_radial_prefilter:
-        for nid, obj in propagated.items():
+        for obj in obj_list:
+            nid = obj.record.norad_id
             radii = np.linalg.norm(obj.positions_km, axis=1)
             if np.all(np.isnan(radii)):
                 radial_bounds[nid] = (np.nan, np.nan)
@@ -271,9 +359,29 @@ def find_conjunctions(
                 radial_bounds[nid] = (float(np.nanmin(radii)), float(np.nanmax(radii)))
                 aabb_bounds[nid] = (np.nanmin(obj.positions_km, axis=0), np.nanmax(obj.positions_km, axis=0))
 
+    satrec_cache: Dict[tuple, object] = {}
+    if refine_tca and propagation_start is not None:
+        for obj in obj_list:
+            key = (obj.record.norad_id, obj.record.line1, obj.record.line2)
+            if key not in satrec_cache:
+                try:
+                    satrec_cache[key] = build_satrec(obj.record)
+                except Exception:
+                    satrec_cache[key] = None
+
+    if use_radial_prefilter and use_spatial_hash and len(obj_list) >= 150:
+        pair_iter = (
+            (obj_list[i], obj_list[j])
+            for i, j in _generate_spatial_hash_candidates(
+                obj_list, threshold_km=threshold_km, refine_tca=refine_tca, cancel_event=cancel_event
+            )
+        )
+    else:
+        pair_iter = combinations(obj_list, 2)
+
     flagged: List[RawConjunction] = []
 
-    for pair_idx, (obj_a, obj_b) in enumerate(combinations(propagated.values(), 2)):
+    for pair_idx, (obj_a, obj_b) in enumerate(pair_iter):
         if cancel_event is not None and (pair_idx & 255) == 0 and cancel_event.is_set():
             raise RuntimeError("Screening job cancelled during conjunction screening.")
 
@@ -293,12 +401,17 @@ def find_conjunctions(
             if np.any(amin - bmax > threshold_km) or np.any(bmin - amax > threshold_km):
                 continue
 
+        sat_a = satrec_cache.get((obj_a.record.norad_id, obj_a.record.line1, obj_a.record.line2))
+        sat_b = satrec_cache.get((obj_b.record.norad_id, obj_b.record.line1, obj_b.record.line2))
+
         result = _closest_approach(
             obj_a,
             obj_b,
             propagation_start=propagation_start,
             refine=refine_tca,
             threshold_km=threshold_km,
+            sat_a=sat_a,
+            sat_b=sat_b,
         )
         if (
             result is not None

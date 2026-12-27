@@ -26,7 +26,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .frames import SUPPORTED_INERTIAL_FRAMES, transform_state_and_covariance
+from .frames import SUPPORTED_INERTIAL_FRAMES, get_eop_for_epoch, transform_state_and_covariance
 from .maneuver import _rk4_step, rtn_to_teme_matrix
 from .models import CovarianceInput, ProbabilityAssessment
 from .probability import assess_conjunction_probability, validate_covariance_matrix
@@ -442,6 +442,7 @@ def parse_and_evaluate_cdm(
         state_prop_notes.append(f"OBJECT2 state propagated {dt2_s:.1f}s to TCA via two-body+J2 RK4.")
 
     # Convert mixed supported inertial frames to common J2000 frame at TCA
+    _, eop_status = get_eop_for_epoch(tca_dt)
     frame_converted = False
     eval_frame = frame1
     if frame1 != frame2:
@@ -548,6 +549,7 @@ def parse_and_evaluate_cdm(
         "format": parsed["format"],
         "tca_iso": tca_dt.isoformat(),
         "reference_frame": eval_frame,
+        "eop_status": eop_status,
         "frame_conversion_applied": frame_converted,
         "state_epoch_1_iso": s_dt1.isoformat(),
         "state_epoch_2_iso": s_dt2.isoformat(),

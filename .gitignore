@@ -4,6 +4,7 @@ backend/**/__pycache__/
 backend/.venv/
 backend/venv/
 backend/data/cache/
+backend/data/*.db
 backend/.pytest_cache/
 *.pyc
 

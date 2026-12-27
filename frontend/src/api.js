@@ -216,6 +216,71 @@ export function analyzeManeuvers({
 }
 
 /**
+ * POST /api/maneuvers/simulate
+ */
+export function simulateManeuver({
+  runId = null,
+  noradIdA,
+  noradIdB,
+  maneuverObject = "A",
+  group = "stations",
+  useSampleData = false,
+  windowHours = 72,
+  stepSeconds = 60,
+  thresholdKm = 25,
+  rtnUnitVector,
+  deltaVMps,
+  leadTimeHours,
+  constraints = null,
+} = {}) {
+  const payload = {
+    run_id: runId || null,
+    norad_id_a: String(noradIdA),
+    norad_id_b: String(noradIdB),
+    maneuver_object: maneuverObject,
+    group,
+    use_sample_data: Boolean(useSampleData),
+    window_hours: Number(windowHours),
+    step_seconds: Number(stepSeconds),
+    threshold_km: Number(thresholdKm),
+    rtn_unit_vector: rtnUnitVector,
+    delta_v_mps: Number(deltaVMps),
+    lead_time_hours: Number(leadTimeHours),
+  };
+  if (constraints && Object.keys(constraints).length > 0) {
+    payload.constraints = constraints;
+  }
+  return request("/api/maneuvers/simulate", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * POST /api/assistant/explain
+ */
+export function askAerospaceAssistant({
+  question,
+  mode = "simple",
+  event = null,
+  provenance = null,
+  maneuverAnalysis = null,
+  simulation = null,
+}) {
+  return request("/api/assistant/explain", {
+    method: "POST",
+    body: JSON.stringify({
+      question,
+      mode,
+      event,
+      provenance,
+      maneuver_analysis: maneuverAnalysis,
+      simulation,
+    }),
+  });
+}
+
+/**
  * GET /api/history/runs
  */
 export function listHistoricalRuns(limit = 50) {

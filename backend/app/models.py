@@ -196,6 +196,7 @@ class CDMEvaluationResponse(BaseModel):
     format: str
     tca_iso: str
     reference_frame: str
+    eop_status: str = "EOP_UNAVAILABLE"
     frame_conversion_applied: bool = False
     state_epoch_1_iso: Optional[str] = None
     state_epoch_2_iso: Optional[str] = None
@@ -303,6 +304,70 @@ class ManeuverAnalysisResponse(BaseModel):
     data_source: str
     candidates: List[ManeuverCandidate]
     notes: List[str] = Field(default_factory=list)
+
+
+class ManeuverSimulationRequest(BaseModel):
+    run_id: Optional[str] = None
+    norad_id_a: str
+    norad_id_b: str
+    maneuver_object: str = "A"
+    group: str = config.DEFAULT_GROUP
+    use_sample_data: bool = False
+    window_hours: float = config.DEFAULT_WINDOW_HOURS
+    step_seconds: float = config.DEFAULT_STEP_SECONDS
+    threshold_km: float = config.DEFAULT_THRESHOLD_KM
+    rtn_unit_vector: List[float]
+    delta_v_mps: float = Field(..., gt=0, le=50.0)
+    lead_time_hours: float = Field(..., gt=0)
+    allow_assumed_sigma: bool = False
+    assumed_sigma_km: Optional[float] = Field(default=None, gt=0)
+    hard_body_radius_m: Optional[float] = Field(default=None, gt=0)
+    constraints: Optional[SpacecraftConstraints] = None
+
+
+class ManeuverSimulationResponse(BaseModel):
+    maneuvering_object_name: str
+    maneuvering_norad_id: str
+    threat_object_name: str
+    threat_norad_id: str
+    delta_v_mps: float
+    burn_model: str
+    burn_duration_seconds: Optional[float] = None
+    estimated_propellant_kg: Optional[float] = None
+    execution_time_iso: str
+    execution_offset_hours: float
+    original_miss_distance_km: float
+    predicted_miss_distance_km: float
+    original_tca_iso: str
+    post_tca_iso: str
+    original_pc: Optional[float] = None
+    post_maneuver_pc: Optional[float] = None
+    t_offsets_hours: List[float]
+    timestamps_iso: List[str]
+    baseline_positions_km: List[List[float]]
+    post_maneuver_positions_km: List[List[float]]
+    threat_positions_km: List[List[float]]
+    baseline_separations_km: List[float]
+    post_separations_km: List[float]
+    propagation_model: str
+    limitations: List[str]
+
+
+class AssistantExplainRequest(BaseModel):
+    question: str
+    mode: str = "simple"  # "simple" | "technical"
+    event: Optional[ConjunctionEvent] = None
+    provenance: Optional[DataProvenance] = None
+    maneuver_analysis: Optional[ManeuverAnalysisResponse] = None
+    simulation: Optional[ManeuverSimulationResponse] = None
+
+
+class AssistantExplainResponse(BaseModel):
+    answer: str
+    mode: str
+    grounded_fields: List[str] = Field(default_factory=list)
+    disclaimers: List[str] = Field(default_factory=list)
+    used_external_llm: bool = False
 
 
 class HistoricalRunSummary(BaseModel):

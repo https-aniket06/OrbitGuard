@@ -29,6 +29,8 @@ from .models import (
     ManeuverAnalysisRequest,
     ManeuverAnalysisResponse,
     ManeuverCandidate,
+    ManeuverSimulationRequest,
+    ManeuverSimulationResponse,
     SecondaryConjunction,
 )
 from .probability import assess_conjunction_probability
@@ -636,4 +638,123 @@ def analyze_avoidance_maneuvers(
         data_source=data_source,
         candidates=candidates,
         notes=notes,
+    )
+
+
+def simulate_maneuver_trajectory(
+    req: ManeuverSimulationRequest,
+    propagated: Dict[str, PropagatedObject],
+    propagation_start: datetime,
+) -> ManeuverSimulationResponse:
+    """
+    Propagate and return real baseline (SGP4) vs. post-maneuver (Encke J2 RK4)
+    trajectories and separation curves for interactive simulation.
+    """
+    if req.norad_id_a not in propagated or req.norad_id_b not in propagated:
+        raise ValueError("One or both NORAD IDs not found in the propagated catalog.")
+
+    if req.maneuver_object.upper() == "B":
+        maneuver_obj = propagated[req.norad_id_b]
+        threat_obj = propagated[req.norad_id_a]
+    else:
+        maneuver_obj = propagated[req.norad_id_a]
+        threat_obj = propagated[req.norad_id_b]
+
+    baseline_ca = _closest_approach(maneuver_obj, threat_obj, propagation_start=propagation_start)
+    if baseline_ca is None:
+        raise ValueError("Could not determine baseline closest approach.")
+
+    tca_offset_s = baseline_ca.t_offset_seconds
+    burn_offset_s = max(0.0, tca_offset_s - req.lead_time_hours * 3600.0)
+    burn_idx = int(np.argmin(np.abs(maneuver_obj.t_offsets - burn_offset_s)))
+    actual_burn_s = float(maneuver_obj.t_offsets[burn_idx])
+
+    rtn_vec = np.asarray(req.rtn_unit_vector, dtype=np.float64)
+    norm_rtn = float(np.linalg.norm(rtn_vec))
+    if norm_rtn < 1e-9:
+        raise ValueError("rtn_unit_vector must be non-zero.")
+    rtn_vec = rtn_vec / norm_rtn
+
+    c = req.constraints
+    post_obj, pred_miss, post_tca_s, _, post_pc, burn_dur_s, burn_model = _evaluate_single_burn(
+        maneuvered_base=maneuver_obj,
+        threat_obj=threat_obj,
+        burn_idx=burn_idx,
+        rtn_dir=rtn_vec,
+        delta_v_mps=req.delta_v_mps,
+        threshold_km=req.threshold_km,
+        propagation_start=propagation_start,
+        allow_assumed_sigma=req.allow_assumed_sigma,
+        assumed_sigma_km=req.assumed_sigma_km,
+        hard_body_radius_m=req.hard_body_radius_m,
+        spacecraft_mass_kg=c.spacecraft_mass_kg if c else None,
+        thruster_isp_s=c.thruster_isp_s if c else None,
+        thrust_n=c.thrust_n if c else None,
+    )
+
+    est_prop_kg: Optional[float] = None
+    if c and c.spacecraft_mass_kg and c.thruster_isp_s:
+        est_prop_kg = round(
+            c.spacecraft_mass_kg * (1.0 - float(np.exp(-req.delta_v_mps / (c.thruster_isp_s * 9.80665)))),
+            4,
+        )
+
+    baseline_pc: Optional[float] = None
+    if req.allow_assumed_sigma and req.assumed_sigma_km is not None:
+        tca_idx = int(np.argmin(np.abs(maneuver_obj.t_offsets - tca_offset_s)))
+        prob = assess_conjunction_probability(
+            r_a_km=maneuver_obj.positions_km[tca_idx],
+            v_a_kmps=maneuver_obj.velocities_kmps[tca_idx],
+            r_b_km=threat_obj.positions_km[tca_idx],
+            v_b_kmps=threat_obj.velocities_kmps[tca_idx],
+            hard_body_radius_m=req.hard_body_radius_m,
+            allow_assumed_sigma=True,
+            assumed_sigma_km=req.assumed_sigma_km,
+        )
+        baseline_pc = prob.collision_probability
+
+    # Extract window from burn_idx to min(len-1, tca_idx + 120 steps) and downsample to <= 160 points
+    end_s = max(tca_offset_s, post_tca_s) + 2.0 * 3600.0
+    end_idx = int(np.searchsorted(maneuver_obj.t_offsets, end_s, side="right"))
+    end_idx = min(len(maneuver_obj.t_offsets), max(burn_idx + 2, end_idx))
+    indices = np.linspace(burn_idx, end_idx - 1, num=min(160, end_idx - burn_idx), dtype=int)
+    indices = np.unique(indices)
+
+    t_hours = [round(float(maneuver_obj.t_offsets[i] / 3600.0), 4) for i in indices]
+    ts_iso = [(propagation_start + timedelta(seconds=float(maneuver_obj.t_offsets[i]))).isoformat() for i in indices]
+    base_pos = [[round(float(x), 3) for x in maneuver_obj.positions_km[i]] for i in indices]
+    post_pos = [[round(float(x), 3) for x in post_obj.positions_km[i]] for i in indices]
+    thr_pos = [[round(float(x), 3) for x in threat_obj.positions_km[i]] for i in indices]
+    base_sep = [round(float(np.linalg.norm(maneuver_obj.positions_km[i] - threat_obj.positions_km[i])), 3) for i in indices]
+    post_sep = [round(float(np.linalg.norm(post_obj.positions_km[i] - threat_obj.positions_km[i])), 3) for i in indices]
+
+    return ManeuverSimulationResponse(
+        maneuvering_object_name=maneuver_obj.record.name,
+        maneuvering_norad_id=maneuver_obj.record.norad_id,
+        threat_object_name=threat_obj.record.name,
+        threat_norad_id=threat_obj.record.norad_id,
+        delta_v_mps=req.delta_v_mps,
+        burn_model=burn_model,
+        burn_duration_seconds=burn_dur_s,
+        estimated_propellant_kg=est_prop_kg,
+        execution_time_iso=(propagation_start + timedelta(seconds=actual_burn_s)).isoformat(),
+        execution_offset_hours=round(actual_burn_s / 3600.0, 3),
+        original_miss_distance_km=round(baseline_ca.miss_distance_km, 3),
+        predicted_miss_distance_km=round(pred_miss, 3),
+        original_tca_iso=(propagation_start + timedelta(seconds=tca_offset_s)).isoformat(),
+        post_tca_iso=(propagation_start + timedelta(seconds=post_tca_s)).isoformat(),
+        original_pc=baseline_pc,
+        post_maneuver_pc=post_pc,
+        t_offsets_hours=t_hours,
+        timestamps_iso=ts_iso,
+        baseline_positions_km=base_pos,
+        post_maneuver_positions_km=post_pos,
+        threat_positions_km=thr_pos,
+        baseline_separations_km=base_sep,
+        post_separations_km=post_sep,
+        propagation_model="SGP4 baseline + Encke differential Cowell RK4 (two-body + J2)",
+        limitations=[
+            "Deterministic trajectory simulation only; Pc is UNAVAILABLE unless validated covariance or opt-in parametric sigma is supplied.",
+            "Differential atmospheric drag, attitude slewing, and secondary object maneuvering are not modeled.",
+        ],
     )

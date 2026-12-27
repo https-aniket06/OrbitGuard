@@ -203,3 +203,15 @@
 .constraints-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
 .constraints-grid input { padding:6px 8px; border:1px solid var(--line); background:#141a18; color:#dce5e0; font:9px 'Courier New',monospace; }
 .cancel-job-btn { margin-top:8px; width:100%; padding:5px; border:1px solid rgba(229,70,87,.45); background:rgba(229,70,87,.09); color:#ef8b95; font:8px 'Courier New',monospace; letter-spacing:.08em; }
+.sim-panel { margin-top:12px; padding:12px; border:1px solid rgba(152,217,209,.35); background:#0c1211; }
+.sim-svg { width:100%; height:130px; margin-top:10px; background:rgba(6,9,9,.7); border:1px solid rgba(200,211,204,.1); }
+.sim-controls { display:flex; align-items:center; gap:8px; margin-top:8px; }
+.sim-controls input[type=range] { flex:1; height:3px; accent-color:var(--cyan); }
+.ai-mode-pills { display:flex; gap:4px; }
+.ai-mode-pills button { padding:3px 7px; border:1px solid var(--line); background:#141a18; color:#82908a; font:7px 'Courier New',monospace; }
+.ai-mode-pills button.active { color:var(--cyan); border-color:rgba(152,217,209,.45); background:rgba(152,217,209,.1); }
+.ai-quick-prompts { display:flex; gap:6px; margin-top:10px; }
+.ai-input-row { display:flex; gap:6px; margin-top:8px; }
+.ai-input-row input { flex:1; padding:6px 8px; border:1px solid var(--line); background:#0c1110; color:#dce5e0; font:9px 'Courier New',monospace; }
+.ai-reply { margin-top:10px; padding:10px; border:1px solid rgba(152,217,209,.28); background:#0c1211; }
+.ai-reply pre { margin:0; white-space:pre-wrap; font:11px/1.5 Arial,sans-serif; color:#d7e0da; }

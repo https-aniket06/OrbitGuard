@@ -81,21 +81,56 @@ def load_eop_table(path: Optional[Path] = None) -> Tuple[Dict[int, EOPRecord], s
     return records, f"EOP_LOADED ({len(records)} daily records from {target.name})"
 
 
-def get_eop_for_epoch(epoch: datetime, eop_table: Optional[Dict[int, EOPRecord]] = None) -> Tuple[Optional[EOPRecord], str]:
-    """Look up EOP for `epoch` with date-coverage validation."""
+def get_eop_for_epoch(
+    epoch: datetime, eop_table: Optional[Dict[int, EOPRecord]] = None
+) -> Tuple[Optional[EOPRecord], str]:
+    """
+    Look up EOP for `epoch` with linear interpolation between adjacent MJD days
+    and strict date-coverage validation (no silent extrapolation).
+    """
     if eop_table is None:
         eop_table, status = load_eop_table()
         if not eop_table:
             return None, status
-    mjd_key = int(round(_datetime_to_mjd(epoch)))
-    rec = eop_table.get(mjd_key)
-    if rec is None:
-        min_mjd, max_mjd = min(eop_table), max(eop_table)
-        return None, f"EOP_OUT_OF_RANGE (Epoch MJD {mjd_key} outside loaded coverage [{min_mjd}, {max_mjd}]; UT1-UTC neglected)"
-    return rec, f"EOP_VALID (MJD {mjd_key}, UT1-UTC={rec.ut1_utc_s:.4f}s, xp={rec.xp_arcsec:.4f}\", yp={rec.yp_arcsec:.4f}\")"
+
+    mjd = _datetime_to_mjd(epoch)
+    min_mjd, max_mjd = min(eop_table), max(eop_table)
+    if mjd < min_mjd or mjd > max_mjd:
+        return None, (
+            f"EOP_OUT_OF_RANGE (Epoch MJD {mjd:.2f} outside loaded coverage [{min_mjd}, {max_mjd}]; "
+            "no extrapolation performed)"
+        )
+
+    mjd0 = int(np.floor(mjd))
+    mjd1 = int(np.ceil(mjd))
+    r0 = eop_table.get(mjd0)
+    r1 = eop_table.get(mjd1)
+    if r0 is None or r1 is None:
+        nearest = eop_table.get(int(round(mjd)))
+        if nearest is None:
+            return None, f"EOP_GAP (Missing EOP record near MJD {mjd:.2f})"
+        return nearest, (
+            f"EOP_VALID_NEAREST (MJD {nearest.mjd:.1f}, UT1-UTC={nearest.ut1_utc_s:.4f}s, "
+            f"xp={nearest.xp_arcsec:.4f}\", yp={nearest.yp_arcsec:.4f}\")"
+        )
+
+    if mjd1 == mjd0:
+        rec = r0
+    else:
+        frac = mjd - mjd0
+        rec = EOPRecord(
+            mjd=mjd,
+            ut1_utc_s=r0.ut1_utc_s + frac * (r1.ut1_utc_s - r0.ut1_utc_s),
+            xp_arcsec=r0.xp_arcsec + frac * (r1.xp_arcsec - r0.xp_arcsec),
+            yp_arcsec=r0.yp_arcsec + frac * (r1.yp_arcsec - r0.yp_arcsec),
+        )
+    return rec, (
+        f"EOP_VALID_INTERP (MJD {mjd:.3f}, UT1-UTC={rec.ut1_utc_s:.4f}s, "
+        f"xp={rec.xp_arcsec:.4f}\", yp={rec.yp_arcsec:.4f}\")"
+    )
 
 
-def _julian_centuries_tt(epoch: datetime, ut1_utc_s: float = 0.0) -> float:
+def _julian_centuries_tt(epoch: datetime) -> float:
     """Compute Julian centuries of TT since J2000.0 (2000-01-01T12:00:00 TT)."""
     if epoch.tzinfo is None:
         epoch = epoch.replace(tzinfo=timezone.utc)
@@ -103,8 +138,47 @@ def _julian_centuries_tt(epoch: datetime, ut1_utc_s: float = 0.0) -> float:
         epoch = epoch.astimezone(timezone.utc)
     j2000 = datetime(2000, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
     # Approximate TT = UTC + 69.184 s (37 leap seconds + 32.184 s)
-    dt_seconds = (epoch - j2000).total_seconds() + 69.184 + ut1_utc_s * 0.0
+    dt_seconds = (epoch - j2000).total_seconds() + 69.184
     return dt_seconds / (86400.0 * 36525.0)
+
+
+def gmst_rad(epoch: datetime, ut1_utc_s: float = 0.0) -> float:
+    """
+    IAU 1982 Greenwich Mean Sidereal Time (radians) using UT1 = UTC + ut1_utc_s.
+    """
+    if epoch.tzinfo is None:
+        epoch = epoch.replace(tzinfo=timezone.utc)
+    else:
+        epoch = epoch.astimezone(timezone.utc)
+    j2000 = datetime(2000, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    dt_ut1_days = ((epoch - j2000).total_seconds() + ut1_utc_s) / 86400.0
+    t_ut1 = dt_ut1_days / 36525.0
+    gmst_sec = (
+        67310.54841
+        + (876600.0 * 3600.0 + 8640184.812866) * t_ut1
+        + 0.093104 * (t_ut1**2)
+        - 6.2e-6 * (t_ut1**3)
+    )
+    return ((gmst_sec % 86400.0) / 86400.0) * 2.0 * np.pi
+
+
+def polar_motion_matrix(xp_arcsec: float, yp_arcsec: float) -> np.ndarray:
+    """Polar motion matrix W(xp, yp) transforming ITRF -> PEF (Vallado)."""
+    arcsec_to_rad = np.pi / (180.0 * 3600.0)
+    xp = xp_arcsec * arcsec_to_rad
+    yp = yp_arcsec * arcsec_to_rad
+    return _rot_y(-xp) @ _rot_x(-yp)
+
+
+def itrf_to_teme_matrix(epoch: datetime, eop: EOPRecord) -> np.ndarray:
+    """
+    Transform vectors from Earth-fixed ITRF to TEME using UT1-UTC (GMST)
+    and polar motion (xp, yp) from a validated EOPRecord.
+    """
+    theta = gmst_rad(epoch, ut1_utc_s=eop.ut1_utc_s)
+    r_pef_to_teme = _rot_z(-theta)
+    r_itrf_to_pef = polar_motion_matrix(eop.xp_arcsec, eop.yp_arcsec)
+    return r_pef_to_teme @ r_itrf_to_pef
 
 
 def _rot_x(angle_rad: float) -> np.ndarray:
@@ -169,9 +243,9 @@ def _nutation_angles_iau80(t_tt: float) -> Tuple[float, float, float]:
 def teme_to_j2000_matrix(epoch: datetime, eop: Optional[EOPRecord] = None) -> np.ndarray:
     """
     Compute the 3x3 orthogonal rotation matrix transforming vectors from
-    TEME -> J2000/EME2000 at `epoch` (applying optional polar motion if EOP provided).
+    TEME -> J2000/EME2000 at `epoch` (IAU-76 precession + IAU-80 nutation).
     """
-    t_tt = _julian_centuries_tt(epoch, ut1_utc_s=eop.ut1_utc_s if eop else 0.0)
+    t_tt = _julian_centuries_tt(epoch)
     eps0, dpsi, deps = _nutation_angles_iau80(t_tt)
     eps = eps0 + deps
 

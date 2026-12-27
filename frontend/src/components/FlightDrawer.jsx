@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Activity, AlertTriangle, ArrowDownRight, Compass, Database, GitCompare, ShieldAlert, X } from "lucide-react";
+import { Activity, AlertTriangle, ArrowDownRight, Bot, Compass, Database, GitCompare, Pause, Play, RotateCcw, ShieldAlert, X } from "lucide-react";
 
-import { evaluateCdm, analyzeManeuvers, comparePairAssessments } from "../api";
+import { analyzeManeuvers, askAerospaceAssistant, comparePairAssessments, evaluateCdm, simulateManeuver } from "../api";
 import { fmt, isoStamp, isoTime, riskInt, sev } from "../constants";
 
 /**
@@ -34,6 +34,9 @@ export default function FlightDrawer({ event, thresholdKm, runId, runContext, on
   const [maneuverResult, setManeuverResult] = useState(null);
   const [maneuverLoading, setManeuverLoading] = useState(false);
   const [maneuverError, setManeuverError] = useState(null);
+  const [simResult, setSimResult] = useState(null);
+  const [simLoading, setSimLoading] = useState(false);
+  const [lastConstraints, setLastConstraints] = useState(null);
   const [pairHistory, setPairHistory] = useState(null);
   const [historyLoading, setHistoryLoading] = useState(false);
 
@@ -41,6 +44,8 @@ export default function FlightDrawer({ event, thresholdKm, runId, runContext, on
   useEffect(() => {
     setManeuverResult(null);
     setManeuverError(null);
+    setSimResult(null);
+    setLastConstraints(null);
     setPairHistory(null);
     setManeuverObject("A");
   }, [event?.norad_id_a, event?.norad_id_b, runId]);
@@ -64,6 +69,8 @@ export default function FlightDrawer({ event, thresholdKm, runId, runContext, on
     if (!event) return;
     setManeuverLoading(true);
     setManeuverError(null);
+    setSimResult(null);
+    setLastConstraints(constraints);
     try {
       const res = await analyzeManeuvers({
         runId: runId ?? event.run_id ?? null,
@@ -88,6 +95,33 @@ export default function FlightDrawer({ event, thresholdKm, runId, runContext, on
       pushToast?.({ tone: "error", title: "MANEUVER ANALYSIS FAILED", message: error.message });
     } finally {
       setManeuverLoading(false);
+    }
+  };
+
+  const handleSimulateCandidate = async (cand) => {
+    if (!event) return;
+    setSimLoading(true);
+    try {
+      const res = await simulateManeuver({
+        runId: runId ?? event.run_id ?? null,
+        noradIdA: event.norad_id_a,
+        noradIdB: event.norad_id_b,
+        maneuverObject,
+        group: runContext?.group ?? "stations",
+        useSampleData: runContext?.useSampleData ?? event.provenance?.mode === "SAMPLE",
+        windowHours: runContext?.windowHours ?? event.provenance?.forecast_horizon_hours ?? 72,
+        stepSeconds: runContext?.stepSeconds ?? 60,
+        thresholdKm,
+        rtnUnitVector: cand.rtn_unit_vector,
+        deltaVMps: cand.delta_v_mps,
+        leadTimeHours: cand.lead_time_hours,
+        constraints: lastConstraints,
+      });
+      setSimResult(res);
+    } catch (error) {
+      pushToast?.({ tone: "error", title: "SIMULATION FAILED", message: error.message });
+    } finally {
+      setSimLoading(false);
     }
   };
 
@@ -208,6 +242,15 @@ export default function FlightDrawer({ event, thresholdKm, runId, runContext, on
               maneuverError={maneuverError}
               maneuverResult={maneuverResult}
               onAnalyze={handleAnalyzeManeuvers}
+              onSimulate={handleSimulateCandidate}
+              simLoading={simLoading}
+              simResult={simResult}
+            />
+
+            <AssistantSection
+              event={event}
+              maneuverResult={maneuverResult}
+              simResult={simResult}
             />
 
             <PairHistorySection
@@ -553,6 +596,9 @@ function ManeuverSection({
   maneuverError,
   maneuverResult,
   onAnalyze,
+  onSimulate,
+  simLoading,
+  simResult,
 }) {
   const [showConstraints, setShowConstraints] = useState(false);
   const [massKg, setMassKg] = useState("");
@@ -687,10 +733,216 @@ function ManeuverSection({
               <small className="maneuver-method">
                 Status: {cand.operational_feasibility} · {cand.calculation_method}
               </small>
+              <div style={{ marginTop: 8 }}>
+                <button
+                  className="history-action-btn secondary"
+                  onClick={() => onSimulate?.(cand)}
+                  disabled={simLoading}
+                >
+                  {simLoading ? "SIMULATING..." : "SIMULATE TRAJECTORY"}
+                </button>
+              </div>
             </div>
           ))}
+          {simResult ? <ManeuverSimulationPanel sim={simResult} /> : null}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+function ManeuverSimulationPanel({ sim }) {
+  const n = sim.t_offsets_hours.length;
+  const [stepIdx, setStepIdx] = useState(Math.max(0, Math.floor(n * 0.7)));
+  const [playing, setPlaying] = useState(false);
+
+  useEffect(() => {
+    setStepIdx(Math.max(0, Math.floor(n * 0.7)));
+    setPlaying(false);
+  }, [sim.execution_time_iso, n]);
+
+  useEffect(() => {
+    if (!playing || n === 0) return;
+    const timer = setInterval(() => {
+      setStepIdx((prev) => (prev + 1 >= n ? 0 : prev + 1));
+    }, 90);
+    return () => clearInterval(timer);
+  }, [playing, n]);
+
+  const idx = Math.min(stepIdx, Math.max(0, n - 1));
+  const curBaseSep = sim.baseline_separations_km[idx] ?? 0;
+  const curPostSep = sim.post_separations_km[idx] ?? 0;
+
+  // Build SVG separation curve (x = index, y = separation km)
+  const W = 420;
+  const H = 130;
+  const PAD = 22;
+  const maxSep = Math.max(...sim.baseline_separations_km, ...sim.post_separations_km, 1);
+  const px = (i) => PAD + (n > 1 ? (i / (n - 1)) * (W - 2 * PAD) : 0);
+  const py = (km) => H - PAD - (km / maxSep) * (H - 2 * PAD);
+  const basePath = sim.baseline_separations_km.map((v, i) => `${i === 0 ? "M" : "L"}${px(i).toFixed(1)},${py(v).toFixed(1)}`).join(" ");
+  const postPath = sim.post_separations_km.map((v, i) => `${i === 0 ? "M" : "L"}${px(i).toFixed(1)},${py(v).toFixed(1)}`).join(" ");
+
+  return (
+    <div className="sim-panel">
+      <div className="drawer-section-head">
+        <span>INTERACTIVE AVOIDANCE SIMULATION ({sim.burn_model})</span>
+        <b>ΔV {sim.delta_v_mps} m/s</b>
+      </div>
+
+      <div className="drawer-kv-grid">
+        <div>
+          <small>ORIG -&gt; POST MISS (DETERMINISTIC)</small>
+          <b>
+            {fmt(sim.original_miss_distance_km, 3)} -&gt; {fmt(sim.predicted_miss_distance_km, 3)} km
+          </b>
+        </div>
+        <div>
+          <small>ORIG -&gt; POST Pc (PROBABILISTIC)</small>
+          <b>
+            {sim.original_pc != null ? sim.original_pc.toExponential(2) : "UNAVAILABLE"} -&gt;{" "}
+            {sim.post_maneuver_pc != null ? sim.post_maneuver_pc.toExponential(2) : "UNAVAILABLE"}
+          </b>
+        </div>
+        <div>
+          <small>EXECUTION / MODEL</small>
+          <b>
+            T+{sim.execution_offset_hours}h · {sim.burn_duration_seconds != null ? `${sim.burn_duration_seconds}s finite` : "impulsive"}
+          </b>
+        </div>
+        <div>
+          <small>TIME @ T+{fmt(sim.t_offsets_hours[idx], 2)}h</small>
+          <b>
+            Base {fmt(curBaseSep, 2)} km | Post {fmt(curPostSep, 2)} km
+          </b>
+        </div>
+      </div>
+
+      <svg className="sim-svg" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Baseline vs post-maneuver separation">
+        <path d={basePath} fill="none" stroke="#e54657" strokeWidth="1.5" strokeDasharray="4 3" />
+        <path d={postPath} fill="none" stroke="#98d9d1" strokeWidth="2" />
+        <line x1={px(idx)} x2={px(idx)} y1={PAD / 2} y2={H - PAD} stroke="#d7a33d" strokeWidth="1" />
+        <circle cx={px(idx)} cy={py(curBaseSep)} r="3.5" fill="#e54657" />
+        <circle cx={px(idx)} cy={py(curPostSep)} r="3.5" fill="#98d9d1" />
+        <text x={PAD} y={13} className="view-axis-label" fill="#98d9d1">
+          CYAN: POST-MANEUVER | RED DASHED: BASELINE (MAX {fmt(maxSep, 0)} KM)
+        </text>
+      </svg>
+
+      <div className="sim-controls">
+        <button className="history-action-btn secondary" onClick={() => setPlaying((p) => !p)}>
+          {playing ? <Pause size={12} /> : <Play size={12} />} {playing ? "PAUSE" : "PLAY"}
+        </button>
+        <button
+          className="history-action-btn secondary"
+          onClick={() => {
+            setPlaying(false);
+            setStepIdx(0);
+          }}
+        >
+          <RotateCcw size={12} /> RESET
+        </button>
+        <input
+          type="range"
+          min="0"
+          max={Math.max(0, n - 1)}
+          value={idx}
+          onChange={(e) => {
+            setPlaying(false);
+            setStepIdx(Number(e.target.value));
+          }}
+        />
+      </div>
+      <small className="maneuver-method">
+        {sim.propagation_model}. {sim.limitations?.[0]}
+      </small>
+    </div>
+  );
+}
+
+function AssistantSection({ event, maneuverResult, simResult }) {
+  const [mode, setMode] = useState("simple");
+  const [question, setQuestion] = useState("Explain this conjunction event and why Pc is or is not available.");
+  const [loading, setLoading] = useState(false);
+  const [reply, setReply] = useState(null);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    setReply(null);
+    setError(null);
+  }, [event?.norad_id_a, event?.norad_id_b]);
+
+  const handleAsk = async (customQ) => {
+    const q = (customQ ?? question).trim();
+    if (!q) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await askAerospaceAssistant({
+        question: q,
+        mode,
+        event,
+        provenance: null,
+        maneuverAnalysis: maneuverResult,
+        simulation: simResult,
+      });
+      setReply(res);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="drawer-section">
+      <div className="drawer-section-head">
+        <span>
+          <Bot size={13} /> AEROSPACE AI ASSISTANT (GROUNDED)
+        </span>
+        <div className="ai-mode-pills">
+          <button className={mode === "simple" ? "active" : ""} onClick={() => setMode("simple")}>
+            SIMPLE
+          </button>
+          <button className={mode === "technical" ? "active" : ""} onClick={() => setMode("technical")}>
+            TECHNICAL
+          </button>
+        </div>
+      </div>
+
+      <div className="ai-quick-prompts">
+        <button className="history-action-btn secondary" onClick={() => handleAsk("Explain this conjunction event, risk score, and Pc.")}>
+          EXPLAIN EVENT
+        </button>
+        <button className="history-action-btn secondary" onClick={() => handleAsk("Explain the maneuver options and limitations.")}>
+          EXPLAIN MANEUVER
+        </button>
+      </div>
+
+      <div className="ai-input-row">
+        <input
+          value={question}
+          onChange={(e) => setQuestion(e.target.value)}
+          placeholder="Ask about TCA, Pc, TLE age, or maneuvers..."
+        />
+        <button className="history-action-btn" onClick={() => handleAsk()} disabled={loading}>
+          {loading ? "ANALYZING..." : "ASK AI"}
+        </button>
+      </div>
+
+      {error ? <p className="drawer-error">{error}</p> : null}
+      {reply ? (
+        <div className="ai-reply">
+          <pre>{reply.answer}</pre>
+          <small className="maneuver-method">
+            Grounded in: {reply.grounded_fields?.join(", ") || "none"} · {reply.disclaimers?.[0]}
+          </small>
+        </div>
+      ) : (
+        <p className="drawer-muted">
+          Explains real backend outputs only; missing covariance or Pc remains UNAVAILABLE.
+        </p>
+      )}
     </div>
   );
 }
