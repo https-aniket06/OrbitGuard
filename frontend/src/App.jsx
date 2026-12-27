@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { AlertTriangle, Download, FileSpreadsheet, FileText, History, Radio, Satellite } from "lucide-react";
+import { AlertTriangle, Compass, Download, FileSpreadsheet, FileText, History, Radio, Satellite } from "lucide-react";
 
 import {
   cancelScreeningJob,
@@ -21,6 +21,7 @@ import {
 import ControlDeck from "./components/ControlDeck";
 import DeckHeader from "./components/DeckHeader";
 import FlightDrawer from "./components/FlightDrawer";
+import GuidedDemoBar from "./components/GuidedDemoBar";
 import HistoryPanel from "./components/HistoryPanel";
 import KpiStrip from "./components/KpiStrip";
 import LedgerPanel from "./components/LedgerPanel";
@@ -127,6 +128,17 @@ export default function App() {
   const [activeView, setActiveView] = useState("screening"); // "screening" | "history"
   const [simOffsetHours, setSimOffsetHours] = useState(0);
   const [livePositions, setLivePositions] = useState(null);
+  const [demoOpen, setDemoOpen] = useState(false);
+  const [demoStep, setDemoStep] = useState(0);
+
+  const handleResetDemo = useCallback(() => {
+    setDemoStep(0);
+    setSelected(null);
+    setActiveView("screening");
+    setProjectionView(PROJECTION_VIEWS[0]);
+    setFilter("All");
+    setQuery("");
+  }, []);
 
   const events = result?.events ?? [];
   const hasRun = result !== null;
@@ -342,6 +354,13 @@ export default function App() {
                 >
                   <History size={12} /> HISTORY
                 </button>
+                <button
+                  className={demoOpen ? "active" : ""}
+                  onClick={() => setDemoOpen((o) => !o)}
+                  title="Toggle Guided Jury Presentation Mode"
+                >
+                  <Compass size={12} /> DEMO GUIDE
+                </button>
               </div>
               <span className={effectiveMode === "SAMPLE" ? "mode-indicator sample" : "mode-indicator"}>
                 <motion.i
@@ -369,6 +388,15 @@ export default function App() {
               </button>
             </div>
           </div>
+
+          <GuidedDemoBar
+            open={demoOpen}
+            stepIndex={demoStep}
+            onStepChange={setDemoStep}
+            onResetDemo={handleResetDemo}
+            onClose={() => setDemoOpen(false)}
+            mode={effectiveMode}
+          />
 
           {result?.provenance ? (
             <div className={`provenance-banner ${result.provenance.mode === "SAMPLE" ? "sample" : ""}`}>

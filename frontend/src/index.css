@@ -215,3 +215,10 @@
 .ai-input-row input { flex:1; padding:6px 8px; border:1px solid var(--line); background:#0c1110; color:#dce5e0; font:9px 'Courier New',monospace; }
 .ai-reply { margin-top:10px; padding:10px; border:1px solid rgba(152,217,209,.28); background:#0c1211; }
 .ai-reply pre { margin:0; white-space:pre-wrap; font:11px/1.5 Arial,sans-serif; color:#d7e0da; }
+.guided-demo-bar { margin-bottom:14px; padding:12px 14px; border:1px solid rgba(152,217,209,.4); border-left:3px solid var(--cyan); background:rgba(13,19,18,.92); }
+.guided-demo-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; color:var(--cyan); font:8px 'Courier New',monospace; letter-spacing:.1em; }
+.guided-demo-head span:first-child { display:inline-flex; align-items:center; gap:6px; }
+.guided-demo-body { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; }
+.guided-demo-body b { display:block; color:#e4ece8; font:11px 'Courier New',monospace; }
+.guided-demo-body p { margin:4px 0 0; max-width:680px; color:#9eb0a8; font:11px/1.5 Arial,sans-serif; }
+.guided-demo-actions { display:flex; gap:6px; align-items:center; }
