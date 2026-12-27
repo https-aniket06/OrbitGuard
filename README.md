@@ -11,7 +11,7 @@ OrbitGuard is a modern space-safety dashboard that pulls live orbital data, prop
 - **Docking Proximity Filtering:** Automatically filters out near-zero (<0.5 km) approaches (such as docked ISS/Tiangong modules) to eliminate false-positive events.
 - **Cross-Group Threat Screening:** Supports screening the space station complex against independent debris objects.
 - **Composite Risk Scoring:** Blends miss distance and relative velocity to produce an actionable 0-100 risk index.
-- **3D Orbit Visualization:** Visually represents satellite orbits and threat points interactively.
+- **Real TEME 2D Orbital Radar:** Plots real SGP4-propagated TEME `(x, y)` coordinates with explicit Z-axis vertical-separation disclosures.
 
 ---
 
@@ -76,7 +76,7 @@ source .venv/bin/activate
 
 pip install -r requirements.txt
 
-# run the backend test suite (19 tests)
+# run the backend test suite (68 tests: 66 offline + 2 live/token-gated)
 pytest -v
 
 # start the FastAPI server
