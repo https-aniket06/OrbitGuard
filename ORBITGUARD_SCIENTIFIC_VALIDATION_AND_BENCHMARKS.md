@@ -9,7 +9,7 @@ Consolidated from Phases 2–8 verification and benchmark suites.
 | Component | Method | Reference Source | Measured Result | Tolerance |
 |---|---|---|---|---|
 | **2D B-Plane $P_c$** | `compute_b_plane_pc` (32×64 Gauss-Legendre) | Analytical isotropic $1 - e^{-R^2 / 2\sigma^2}$ | `rel_err = 4.01e-14` | `< 1e-4` |
-| **2D B-Plane $P_c$ (Anisotropic/Ill-Conditioned)** | `compute_b_plane_pc` | Independent `scipy.integrate.dblquad` | Match within `rel < 1e-4` | `1e-4` |
+| **2D B-Plane $P_c$ (Anisotropic/Ill-Conditioned/Sharp-Peak)** | `compute_b_plane_pc` (`R/sigma_min > 10` clipped `dblquad` + `12*sigma_max` fast-path) | Independent `scipy.integrate.dblquad` | Match within `rel < 1e-4` across `10^6:1` anisotropy, rotated, `10-sigma` tail (`2.485e-25`), & `sigma=1e-6 km` | `1e-4` |
 | **Sub-Step TCA Refinement** | `GOLDEN_SECTION_MULTI_MINIMA_SGP4` (120 s grid) | Independent 0.1 s brute-force SGP4 scan | `4.5677 km @ 1454.33 s` vs `4.5703 km @ 1454.30 s` (coarse was `85.57 km`) | `< 0.1 km` |
 | **Multi-Regime SGP4 Consistency** | `propagate_at_offset` (`-1h, 0h, +6h`) | Direct `sgp4.api.Satrec` (LEO, MEO, GEO, HEO, SSO) | `< 1e-12 km`, `< 1e-14 km/s` | `1e-12 km` |
 | **SGP4 Short-Arc vs Independent ODE** | `propagate_at_offset` (10 min LEO) | Independent SciPy `DOP853` (two-body+$J_2$) | `< 15.0 km` (reflects $J_3/J_4/B^*$ drag) | `< 15 km` |

@@ -107,9 +107,9 @@ class ConjunctionEvent(BaseModel):
 
 class ConjunctionRequest(BaseModel):
     group: str = config.DEFAULT_GROUP
-    threshold_km: float = config.DEFAULT_THRESHOLD_KM
-    window_hours: float = config.DEFAULT_WINDOW_HOURS
-    step_seconds: float = config.DEFAULT_STEP_SECONDS
+    threshold_km: float = Field(default=config.DEFAULT_THRESHOLD_KM, gt=0, le=5000)
+    window_hours: float = Field(default=config.DEFAULT_WINDOW_HOURS, gt=0, le=336)
+    step_seconds: float = Field(default=config.DEFAULT_STEP_SECONDS, gt=0, le=3600)
     use_sample_data: bool = False
     force_refresh: bool = False
     allow_assumed_sigma: bool = False

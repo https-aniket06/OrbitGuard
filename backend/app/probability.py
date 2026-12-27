@@ -117,6 +117,40 @@ def compute_b_plane_pc(
     mu_rot = eigvecs.T @ mu_2d
     xm, ym = float(mu_rot[0]), float(mu_rot[1])
 
+    # Sharp-peak regime (R >> sigma): fixed [0, R] quadrature can under-sample the Gaussian peak.
+    if hard_body_radius_km / min(sigma_x, sigma_y) > 10.0:
+        if b_miss_km + 12.0 * max(sigma_x, sigma_y) <= hard_body_radius_km:
+            return 1.0, b_miss_km, None
+        from scipy.integrate import dblquad
+
+        x_lo = max(-hard_body_radius_km, xm - 10.0 * sigma_x)
+        x_hi = min(hard_body_radius_km, xm + 10.0 * sigma_x)
+        if x_hi <= x_lo:
+            return 0.0, b_miss_km, None
+        norm_const = 2.0 * np.pi * sigma_x * sigma_y
+
+        def _y_lo(x_val: float) -> float:
+            lim = float(np.sqrt(max(0.0, hard_body_radius_km**2 - x_val**2)))
+            return max(-lim, ym - 10.0 * sigma_y)
+
+        def _y_hi(x_val: float) -> float:
+            lim = float(np.sqrt(max(0.0, hard_body_radius_km**2 - x_val**2)))
+            return max(_y_lo(x_val), min(lim, ym + 10.0 * sigma_y))
+
+        integral, _ = dblquad(
+            lambda y_val, x_val: float(
+                np.exp(-0.5 * (((x_val - xm) / sigma_x) ** 2 + ((y_val - ym) / sigma_y) ** 2))
+            )
+            / norm_const,
+            x_lo,
+            x_hi,
+            _y_lo,
+            _y_hi,
+            epsabs=1e-13,
+            epsrel=1e-10,
+        )
+        return max(0.0, min(1.0, float(integral))), b_miss_km, None
+
     # Gauss-Legendre polar quadrature over r in [0, R], theta in [0, 2*pi]
     r_grid = _R_UNIT[:, None] * hard_body_radius_km  # (Nr, 1)
     cos_t = np.cos(_THETA)[None, :]  # (1, Nt)

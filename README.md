@@ -76,7 +76,7 @@ source .venv/bin/activate
 
 pip install -r requirements.txt
 
-# run the backend test suite (68 tests: 66 offline + 2 live/token-gated)
+# run the backend test suite (88 tests: 86 offline + 2 live/token-gated)
 pytest -v
 
 # start the FastAPI server
