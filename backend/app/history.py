@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from . import config
+from . import config, migrations
 from .models import (
     ConjunctionEvent,
     ConjunctionResponse,
@@ -44,81 +44,8 @@ def _connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
 
 
 def init_db(db_path: Optional[Path] = None) -> None:
-    """Create historical tracking tables if they do not yet exist."""
-    with _connect(db_path) as conn:
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS screening_runs (
-                run_id TEXT PRIMARY KEY,
-                generated_at_iso TEXT NOT NULL,
-                group_name TEXT NOT NULL,
-                mode TEXT NOT NULL,
-                data_source TEXT NOT NULL,
-                objects_tracked INTEGER NOT NULL,
-                window_hours REAL NOT NULL,
-                threshold_km REAL NOT NULL,
-                step_seconds REAL NOT NULL,
-                event_count INTEGER NOT NULL,
-                critical_count INTEGER NOT NULL,
-                stale_objects_count INTEGER NOT NULL,
-                provenance_json TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tle_snapshots (
-                snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id TEXT NOT NULL REFERENCES screening_runs(run_id) ON DELETE CASCADE,
-                norad_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                line1 TEXT NOT NULL,
-                line2 TEXT NOT NULL,
-                epoch_iso TEXT,
-                retrieved_at_iso TEXT,
-                source TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS conjunction_events (
-                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id TEXT NOT NULL REFERENCES screening_runs(run_id) ON DELETE CASCADE,
-                object_a TEXT NOT NULL,
-                object_b TEXT NOT NULL,
-                norad_id_a TEXT NOT NULL,
-                norad_id_b TEXT NOT NULL,
-                miss_distance_km REAL NOT NULL,
-                relative_velocity_kmps REAL NOT NULL,
-                time_to_closest_approach_hours REAL NOT NULL,
-                closest_approach_iso TEXT NOT NULL,
-                risk_score REAL NOT NULL,
-                urgency TEXT NOT NULL,
-                collision_probability REAL,
-                uncertainty_status TEXT,
-                data_quality_status TEXT,
-                tle_epoch_a_iso TEXT,
-                tle_epoch_b_iso TEXT,
-                tle_age_a_hours REAL,
-                tle_age_b_hours REAL,
-                probability_json TEXT,
-                provenance_json TEXT
-            );
-
-            CREATE TABLE IF NOT EXISTS maneuver_analyses (
-                analysis_id TEXT PRIMARY KEY,
-                run_id TEXT,
-                analyzed_at_iso TEXT NOT NULL,
-                norad_id_a TEXT NOT NULL,
-                norad_id_b TEXT NOT NULL,
-                maneuvering_norad_id TEXT NOT NULL,
-                threat_norad_id TEXT NOT NULL,
-                response_json TEXT NOT NULL
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_events_norad_pair
-                ON conjunction_events(norad_id_a, norad_id_b);
-            CREATE INDEX IF NOT EXISTS idx_events_run
-                ON conjunction_events(run_id);
-            CREATE INDEX IF NOT EXISTS idx_tles_run
-                ON tle_snapshots(run_id);
-            """
-        )
+    """Create/upgrade historical tracking tables idempotently via migrations."""
+    migrations.run_migrations(db_path)
 
 
 def classify_pair_trend(

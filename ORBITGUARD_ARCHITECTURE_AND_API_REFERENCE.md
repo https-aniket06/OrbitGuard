@@ -3,8 +3,12 @@
 ---
 
 ## 1. Backend Modules (`orbitguard/backend/app/`)
-- `main.py`: FastAPI routes, job manager (`_JOBS`, `_JOBS_LOCK`, `_cleanup_expired_jobs_locked`), CORS.
-- `config.py`: Tunable thresholds (`MAX_OBJECTS_PER_RUN=60`, `STALE_TLE_THRESHOLD_HOURS=48.0`, WGS-84 constants).
+- `main.py`: FastAPI routes, lifespan startup (config validation, migrations, interrupted-job recovery), structured logging & rate-limit middleware, job manager (`_JOBS`, `_JOBS_LOCK`).
+- `config.py`: Tunable thresholds (`MAX_OBJECTS_PER_RUN=60`, `STALE_TLE_THRESHOLD_HOURS=48.0`, WGS-84 constants), `ORBITGUARD_ENV`, `ORBITGUARD_API_KEY`, `ORBITGUARD_CORS_ORIGINS`, `validate_runtime_config()`.
+- `security.py`: `require_api_key` (`X-API-Key` / `Bearer`), `SlidingWindowRateLimiter`.
+- `logging_utils.py`: Structured JSON logger (`request_id`, `job_id`, `endpoint`, `status`, `duration_ms`).
+- `migrations.py`: Versioned idempotent SQLite schema migrations (`schema_migrations`).
+- `jobs_store.py`: SQLite-backed durable screening jobs (`screening_jobs`) & restart recovery (`INTERRUPTED`).
 - `models.py`: Pydantic request/response schemas.
 - `tle_fetcher.py`: CelesTrak GP/TLE ingestion, disk cache, Line 1 epoch parsing, strict `LIVE` vs `SAMPLE` isolation.
 - `propagator.py`: Vectorized `sgp4_array` propagation + `build_satrec` / `propagate_at_offset`.

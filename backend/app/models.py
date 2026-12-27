@@ -187,7 +187,7 @@ class ProbabilityEvaluationRequest(BaseModel):
 
 
 class CDMEvaluationRequest(BaseModel):
-    cdm_content: str
+    cdm_content: str = Field(..., min_length=1, max_length=config.MAX_CDM_BYTES)
     hard_body_radius_m: Optional[float] = Field(default=None, gt=0)
     allow_assumed_hbr: bool = False
 

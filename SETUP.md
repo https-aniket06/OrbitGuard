@@ -44,6 +44,11 @@ Open <http://localhost:5173>. Requires **Node 20.19+ or 22.12+** (Vite 8).
 
 Production build: `npm run build` → `frontend/dist/`, then `npm run preview`.
 
+### Production & Docker Startup (MVP)
+- **Production backend (no reload):** `cd orbitguard/backend && ORBITGUARD_ENV=production ORBITGUARD_API_KEY=<16+-char-secret> python run_prod.py`
+- **Docker Compose:** `cd orbitguard && docker compose up --build` (frontend on `:8080`, backend on `:8000`, persistent SQLite volume `orbitguard_data`; stop with `docker compose down`).
+- **Key Environment Variables:** `ORBITGUARD_ENV` (`development`/`production`), `ORBITGUARD_API_KEY` (required in `production`, optional in `development`), `ORBITGUARD_CORS_ORIGINS`, `ORBITGUARD_RATE_LIMIT_PER_MIN` (`120`), `ORBITGUARD_MAX_CDM_BYTES` (`524288`).
+
 ### First run
 
 The dashboard starts **empty on purpose** — no fake seed data, so nothing on

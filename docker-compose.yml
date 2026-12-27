@@ -1,0 +1,31 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      ORBITGUARD_ENV: ${ORBITGUARD_ENV:-development}
+      ORBITGUARD_API_KEY: ${ORBITGUARD_API_KEY:-}
+      ORBITGUARD_CORS_ORIGINS: ${ORBITGUARD_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:8080}
+      ORBITGUARD_DB_PATH: /app/data/orbitguard_history.db
+      ORBITGUARD_RATE_LIMIT_PER_MIN: ${ORBITGUARD_RATE_LIMIT_PER_MIN:-120}
+    volumes:
+      - orbitguard_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  orbitguard_data:

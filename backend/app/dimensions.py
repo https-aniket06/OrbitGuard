@@ -22,7 +22,7 @@ from typing import Dict, List, Optional
 import requests
 from pydantic import BaseModel, Field
 
-from . import config
+from . import config, migrations
 
 
 class SpacecraftDimension(BaseModel):
@@ -43,19 +43,7 @@ def _connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
 
 
 def init_dimensions_table(db_path: Optional[Path] = None) -> None:
-    with _connect(db_path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS spacecraft_dimensions (
-                norad_id TEXT PRIMARY KEY,
-                radius_m REAL NOT NULL,
-                source TEXT NOT NULL,
-                retrieved_at_iso TEXT NOT NULL,
-                is_verified INTEGER NOT NULL DEFAULT 1,
-                notes TEXT
-            )
-            """
-        )
+    migrations.run_migrations(db_path)
 
 
 def save_operator_dimension(

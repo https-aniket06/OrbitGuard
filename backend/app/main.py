@@ -18,18 +18,22 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
-from . import assistant, config, dimensions, history
+from . import assistant, config, dimensions, history, jobs_store, migrations
 from .cdm_parser import CDMParseError, parse_and_evaluate_cdm
 from .conjunction import find_conjunctions
 from .dimensions import SpacecraftDimension
+from .logging_utils import get_logger
 from .maneuver import analyze_avoidance_maneuvers, simulate_maneuver_trajectory
+from .security import client_identifier, rate_limiter, require_api_key
 from .models import (
     AssistantExplainRequest,
     AssistantExplainResponse,
@@ -65,10 +69,26 @@ from .tle_fetcher import (
     tle_age_hours,
 )
 
+logger = get_logger("orbitguard.api")
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    config.validate_runtime_config()
+    migrations.run_migrations()
+    recovered = jobs_store.recover_interrupted_jobs()
+    logger.info(
+        "OrbitGuard startup complete",
+        extra={"status": "ok", "error_type": f"recovered_jobs={recovered}"},
+    )
+    yield
+
+
 app = FastAPI(
     title="OrbitGuard API",
     description="Satellite conjunction & collision risk screening pipeline.",
     version="0.1.0",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(
@@ -80,6 +100,50 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def request_context_and_rate_limit(request: Request, call_next):
+    req_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())[:12]
+    path = request.url.path
+    if path != "/api/health" and not rate_limiter.check(client_identifier(request), config.RATE_LIMIT_PER_MIN):
+        logger.warning(
+            "Rate limit exceeded",
+            extra={"request_id": req_id, "endpoint": path, "status": 429, "error_type": "RateLimit"},
+        )
+        return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded.", "request_id": req_id})
+
+    t0 = time.perf_counter()
+    try:
+        response = await call_next(request)
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        response.headers["X-Request-ID"] = req_id
+        logger.info(
+            "HTTP request completed",
+            extra={
+                "request_id": req_id,
+                "endpoint": path,
+                "status": response.status_code,
+                "duration_ms": duration_ms,
+            },
+        )
+        return response
+    except Exception as exc:
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        logger.error(
+            "Unhandled server exception",
+            extra={
+                "request_id": req_id,
+                "endpoint": path,
+                "status": 500,
+                "duration_ms": duration_ms,
+                "error_type": type(exc).__name__,
+            },
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error.", "request_id": req_id},
+        )
+
+
 @app.get("/api/health", response_model=HealthResponse)
 def health() -> HealthResponse:
     return HealthResponse(
@@ -89,7 +153,7 @@ def health() -> HealthResponse:
     )
 
 
-@app.get("/api/tles", response_model=list[TLERecord])
+@app.get("/api/tles", response_model=list[TLERecord], dependencies=[Depends(require_api_key)])
 def list_tles(group: str = config.DEFAULT_GROUP, use_sample_data: bool = False) -> list[TLERecord]:
     try:
         return get_tles(group=group, use_sample_data=use_sample_data)
@@ -225,11 +289,12 @@ def _cleanup_expired_jobs_locked(now_mono: Optional[float] = None) -> int:
     return removed
 
 _VALID_JOB_TRANSITIONS: Dict[str, set[str]] = {
-    "QUEUED": {"RUNNING", "CANCELLED"},
-    "RUNNING": {"COMPLETED", "FAILED", "CANCELLED"},
+    "QUEUED": {"RUNNING", "CANCELLED", "INTERRUPTED"},
+    "RUNNING": {"COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"},
     "COMPLETED": set(),
     "FAILED": set(),
     "CANCELLED": set(),
+    "INTERRUPTED": set(),
 }
 
 
@@ -263,8 +328,15 @@ def _transition_job_locked(
         job.error = error
     if result is not None:
         job.result = result
-    if new_status in ("COMPLETED", "FAILED", "CANCELLED"):
+    if new_status in ("COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"):
         _JOB_FINISHED_AT[job_id] = time.monotonic()
+    try:
+        jobs_store.save_job(job)
+    except Exception as exc:
+        logger.error(
+            "Failed to persist job transition",
+            extra={"job_id": job_id, "error_type": type(exc).__name__},
+        )
     return True
 
 
@@ -405,7 +477,7 @@ def _execute_screening_pipeline(
     return resp
 
 
-@app.post("/api/conjunctions/run", response_model=ConjunctionResponse)
+@app.post("/api/conjunctions/run", response_model=ConjunctionResponse, dependencies=[Depends(require_api_key)])
 def run_conjunction_pipeline(req: ConjunctionRequest) -> ConjunctionResponse:
     try:
         return _execute_screening_pipeline(req)
@@ -450,7 +522,7 @@ def _run_job_thread(job_id: str, req: ConjunctionRequest, cancel_ev: threading.E
                 _transition_job_locked(job_id, "FAILED", stage="FAILED", error=str(exc))
 
 
-@app.post("/api/conjunctions/jobs", response_model=ScreeningJobStatus)
+@app.post("/api/conjunctions/jobs", response_model=ScreeningJobStatus, dependencies=[Depends(require_api_key)])
 def start_screening_job(req: ConjunctionRequest) -> ScreeningJobStatus:
     job_id = str(uuid.uuid4())
     cancel_ev = threading.Event()
@@ -461,38 +533,49 @@ def start_screening_job(req: ConjunctionRequest) -> ScreeningJobStatus:
     )
     with _JOBS_LOCK:
         _cleanup_expired_jobs_locked()
+        try:
+            jobs_store.cleanup_expired_jobs(JOB_TTL_SECONDS, MAX_RETAINED_JOBS)
+        except Exception:
+            pass
         _JOBS[job_id] = status
         _JOB_CANCEL_FLAGS[job_id] = cancel_ev
+        jobs_store.save_job(status)
         snapshot = status.model_copy(deep=True)
     t = threading.Thread(target=_run_job_thread, args=(job_id, req, cancel_ev), daemon=True)
     t.start()
     return snapshot
 
 
-@app.get("/api/conjunctions/jobs/{job_id}", response_model=ScreeningJobStatus)
+@app.get("/api/conjunctions/jobs/{job_id}", response_model=ScreeningJobStatus, dependencies=[Depends(require_api_key)])
 def get_screening_job(job_id: str) -> ScreeningJobStatus:
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
-        return job.model_copy(deep=True)
+        if job is not None:
+            return job.model_copy(deep=True)
+    persisted = jobs_store.get_job(job_id)
+    if persisted is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return persisted
 
 
-@app.delete("/api/conjunctions/jobs/{job_id}", response_model=ScreeningJobStatus)
+@app.delete("/api/conjunctions/jobs/{job_id}", response_model=ScreeningJobStatus, dependencies=[Depends(require_api_key)])
 def cancel_screening_job(job_id: str) -> ScreeningJobStatus:
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
-        ev = _JOB_CANCEL_FLAGS.get(job_id)
-        if ev:
-            ev.set()
-        if job.status in ("QUEUED", "RUNNING"):
-            _transition_job_locked(job_id, "CANCELLED", stage="CANCELLED")
-        return job.model_copy(deep=True)
+        if job is not None:
+            ev = _JOB_CANCEL_FLAGS.get(job_id)
+            if ev:
+                ev.set()
+            if job.status in ("QUEUED", "RUNNING"):
+                _transition_job_locked(job_id, "CANCELLED", stage="CANCELLED")
+            return job.model_copy(deep=True)
+    persisted = jobs_store.get_job(job_id)
+    if persisted is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return persisted
 
 
-@app.get("/api/orbits/positions", response_model=List[ScreenedObjectPosition])
+@app.get("/api/orbits/positions", response_model=List[ScreenedObjectPosition], dependencies=[Depends(require_api_key)])
 def get_orbit_positions(run_id: str, t_offset_hours: float = 0.0) -> List[ScreenedObjectPosition]:
     """Propagate archived TLEs from `run_id` to `t_offset_hours` using SGP4."""
     detail = history.get_run_detail(run_id)
@@ -519,7 +602,7 @@ def get_orbit_positions(run_id: str, t_offset_hours: float = 0.0) -> List[Screen
     return out
 
 
-@app.post("/api/probability/evaluate", response_model=ProbabilityAssessment)
+@app.post("/api/probability/evaluate", response_model=ProbabilityAssessment, dependencies=[Depends(require_api_key)])
 def evaluate_probability(req: ProbabilityEvaluationRequest) -> ProbabilityAssessment:
     return assess_conjunction_probability(
         r_a_km=np.asarray(req.position_a_km, dtype=np.float64),
@@ -539,12 +622,12 @@ def evaluate_probability(req: ProbabilityEvaluationRequest) -> ProbabilityAssess
     )
 
 
-@app.get("/api/dimensions", response_model=List[SpacecraftDimension])
+@app.get("/api/dimensions", response_model=List[SpacecraftDimension], dependencies=[Depends(require_api_key)])
 def list_spacecraft_dimensions() -> List[SpacecraftDimension]:
     return dimensions.list_dimensions()
 
 
-@app.post("/api/dimensions", response_model=SpacecraftDimension)
+@app.post("/api/dimensions", response_model=SpacecraftDimension, dependencies=[Depends(require_api_key)])
 def register_spacecraft_dimension(dim: SpacecraftDimension) -> SpacecraftDimension:
     return dimensions.save_operator_dimension(
         norad_id=dim.norad_id,
@@ -555,7 +638,7 @@ def register_spacecraft_dimension(dim: SpacecraftDimension) -> SpacecraftDimensi
     )
 
 
-@app.post("/api/cdm/evaluate", response_model=CDMEvaluationResponse)
+@app.post("/api/cdm/evaluate", response_model=CDMEvaluationResponse, dependencies=[Depends(require_api_key)])
 def evaluate_cdm(req: CDMEvaluationRequest) -> CDMEvaluationResponse:
     try:
         res = parse_and_evaluate_cdm(
@@ -568,7 +651,7 @@ def evaluate_cdm(req: CDMEvaluationRequest) -> CDMEvaluationResponse:
     return CDMEvaluationResponse(**res)
 
 
-@app.post("/api/maneuvers/analyze", response_model=ManeuverAnalysisResponse)
+@app.post("/api/maneuvers/analyze", response_model=ManeuverAnalysisResponse, dependencies=[Depends(require_api_key)])
 def analyze_maneuvers(req: ManeuverAnalysisRequest) -> ManeuverAnalysisResponse:
     start = datetime.now(timezone.utc)
     if req.run_id:
@@ -615,7 +698,7 @@ def analyze_maneuvers(req: ManeuverAnalysisRequest) -> ManeuverAnalysisResponse:
     return analysis
 
 
-@app.post("/api/maneuvers/simulate", response_model=ManeuverSimulationResponse)
+@app.post("/api/maneuvers/simulate", response_model=ManeuverSimulationResponse, dependencies=[Depends(require_api_key)])
 def simulate_maneuver(req: ManeuverSimulationRequest) -> ManeuverSimulationResponse:
     start = datetime.now(timezone.utc)
     if req.run_id:
@@ -647,17 +730,17 @@ def simulate_maneuver(req: ManeuverSimulationRequest) -> ManeuverSimulationRespo
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/api/assistant/explain", response_model=AssistantExplainResponse)
+@app.post("/api/assistant/explain", response_model=AssistantExplainResponse, dependencies=[Depends(require_api_key)])
 def explain_with_ai_assistant(req: AssistantExplainRequest) -> AssistantExplainResponse:
     return assistant.explain_with_assistant(req)
 
 
-@app.get("/api/history/runs", response_model=List[HistoricalRunSummary])
+@app.get("/api/history/runs", response_model=List[HistoricalRunSummary], dependencies=[Depends(require_api_key)])
 def list_historical_runs(limit: int = 50) -> List[HistoricalRunSummary]:
     return history.list_runs(limit=limit)
 
 
-@app.get("/api/history/runs/{run_id}", response_model=HistoricalRunDetail)
+@app.get("/api/history/runs/{run_id}", response_model=HistoricalRunDetail, dependencies=[Depends(require_api_key)])
 def get_historical_run(run_id: str) -> HistoricalRunDetail:
     detail = history.get_run_detail(run_id)
     if detail is None:
@@ -665,7 +748,7 @@ def get_historical_run(run_id: str) -> HistoricalRunDetail:
     return detail
 
 
-@app.get("/api/history/conjunctions", response_model=List[HistoricalConjunctionRecord])
+@app.get("/api/history/conjunctions", response_model=List[HistoricalConjunctionRecord], dependencies=[Depends(require_api_key)])
 def search_historical_conjunctions(
     query: str = "",
     norad_id: str = "",
@@ -674,6 +757,6 @@ def search_historical_conjunctions(
     return history.search_conjunctions(query=query, norad_id=norad_id, limit=limit)
 
 
-@app.get("/api/history/compare", response_model=PairEvolutionResponse)
+@app.get("/api/history/compare", response_model=PairEvolutionResponse, dependencies=[Depends(require_api_key)])
 def compare_pair_assessments(norad_id_a: str, norad_id_b: str) -> PairEvolutionResponse:
     return history.get_pair_evolution(norad_id_a=norad_id_a, norad_id_b=norad_id_b)

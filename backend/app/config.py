@@ -68,8 +68,25 @@ RISK_VELOCITY_WEIGHT = 0.3
 # Typical LEO relative velocities for crossing orbits top out around 14-15 km/s.
 RISK_VELOCITY_REFERENCE_KMPS = 15.0
 
-# --- CORS (frontend dev server) ------------------------------------------
-FRONTEND_ORIGINS = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]
+# --- Environment, Security & CORS ------------------------------------------
+ENVIRONMENT = os.environ.get("ORBITGUARD_ENV", "development").strip().lower()
+API_KEY = os.environ.get("ORBITGUARD_API_KEY", "").strip()
+MAX_CDM_BYTES = int(os.environ.get("ORBITGUARD_MAX_CDM_BYTES", 524288))  # 512 KB
+RATE_LIMIT_PER_MIN = int(os.environ.get("ORBITGUARD_RATE_LIMIT_PER_MIN", 120))
+
+_DEFAULT_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+_RAW_ORIGINS = os.environ.get("ORBITGUARD_CORS_ORIGINS", _DEFAULT_ORIGINS)
+FRONTEND_ORIGINS = [o.strip() for o in _RAW_ORIGINS.split(",") if o.strip()]
+
+
+def validate_runtime_config() -> None:
+    """Fail clearly on insecure or invalid runtime configuration."""
+    if ENVIRONMENT not in ("development", "production", "test"):
+        raise ValueError(f"Unsupported ORBITGUARD_ENV '{ENVIRONMENT}'. Expected development, production, or test.")
+    if any(o == "*" for o in FRONTEND_ORIGINS):
+        raise ValueError("Wildcard '*' is not permitted in ORBITGUARD_CORS_ORIGINS.")
+    if not FRONTEND_ORIGINS:
+        raise ValueError("ORBITGUARD_CORS_ORIGINS must specify at least one explicit origin.")
+    if ENVIRONMENT == "production":
+        if not API_KEY or len(API_KEY) < 16:
+            raise ValueError("ORBITGUARD_API_KEY (>= 16 chars) is required when ORBITGUARD_ENV=production.")
