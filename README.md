@@ -1,7 +1,7 @@
 # OrbitGuard
 
 **Real-Time Satellite Conjunction & Collision Risk Screening Dashboard**  
-*Built for SUPERNOVA: Beyond the Cosmos by Team The Bit Busters (DRIEMS University)*
+*By Aniket Parida (DRIEMS University)*
 
 OrbitGuard is a modern space-safety dashboard that pulls live orbital data, propagates satellite trajectories forward in time, screens for close-approach events, and ranks collision risks in an intuitive, interactive UI.
 
@@ -21,15 +21,24 @@ OrbitGuard is a modern space-safety dashboard that pulls live orbital data, prop
 orbitguard/
 ├── backend/                 FastAPI service — the actual pipeline
 │   ├── app/
-│   │   ├── main.py          API routes
-│   │   ├── config.py        every tunable constant lives here
+│   │   ├── main.py          FastAPI routes, lifespan, logging & rate-limit middleware
+│   │   ├── config.py        tunable constants & runtime validation
 │   │   ├── models.py        Pydantic request/response schemas
+│   │   ├── security.py      API-key auth & sliding-window rate limiter
+│   │   ├── logging_utils.py structured JSON logger
+│   │   ├── migrations.py    versioned SQLite migrations (WAL mode)
+│   │   ├── jobs_store.py    durable SQLite screening jobs & restart recovery
 │   │   ├── tle_fetcher.py   pulls + caches TLEs from CelesTrak (strict LIVE vs SAMPLE)
-│   │   ├── propagator.py    SGP4 orbit propagation
-│   │   ├── conjunction.py   pairwise closest-approach screening
+│   │   ├── propagator.py    vectorized SGP4 orbit propagation
+│   │   ├── conjunction.py   radial/AABB/cKDTree screening & multi-minima TCA refinement
 │   │   ├── risk_scoring.py  turns geometry into a 0-100 risk score
-│   │   ├── probability.py   2D B-plane collision probability (Pc) & covariance validation
-│   │   ├── maneuver.py      RTN / Encke J2 avoidance maneuver & secondary screening
+│   │   ├── probability.py   2D B-plane collision probability (Pc) & sharp-peak dblquad
+│   │   ├── cdm_parser.py    CCSDS CDM KVN/XML subset parser & 6x6 J2 STM
+│   │   ├── frames.py        IAU-76/FK5 inertial & EOP-aware ITRF->TEME transforms
+│   │   ├── maneuver.py      RTN / Encke J2 avoidance maneuver & trajectory simulation
+│   │   ├── assistant.py     grounded Aerospace AI Assistant + post-output verifier
+│   │   ├── monitoring.py    persistent watchlists, alert lifecycle & notifications
+│   │   ├── scheduler.py     single-process recurring watchlist scheduler
 │   │   └── history.py       SQLite historical run, TLE snapshot & maneuver persistence
 │   ├── data/
 │   │   ├── sample_tles.txt  offline demo data (see below)
@@ -208,24 +217,15 @@ logic.
 
 ---
 
-## Known limitations / what a v2 would add
+## Known limitations & architecture notes
 
-- **Conjunction screening is O(n² × timesteps)** — fine for the "stations"
-  group or a few dozen objects, but would need a coarse spatial/altitude
-  pre-filter before scaling to a full multi-thousand-object catalog.
-- **The 3D orbit view is schematic**, not a literal replay of the
-  SGP4-propagated path — the API currently returns the scored
-  closest-approach summary rather than the full per-timestep trajectory.
-  Extending `ConjunctionEvent` (or adding a dedicated endpoint) to include
-  the position samples from `PropagatedObject` would make the 3D view
-  physically exact.
-- **No persistence layer** — every run is stateless. A production version
-  would store historical runs so you can track how a conjunction's risk
-  evolves as fresher TLE data comes in.
+- **Single-Operator MVP Scope:** OrbitGuard is a research prototype / single-operator MVP (NOT operationally certified or flight-ready). Interactive API screening is capped at `MAX_OBJECTS_PER_RUN = 60`; large-catalog screening uses `cKDTree` spatial-temporal candidate pruning + vectorized batching (`use_spatial_hash=True`).
+- **Real TEME 2D Radar & Simulation:** The orbital radar plots real SGP4-propagated TEME `(x, y)` coordinates (with an explicit 2D Z-axis disclaimer), and the Flight Analysis drawer includes an interactive Encke $J_2$ trajectory simulator.
+- **Persistent SQLite Storage:** Historical screening runs, TLE snapshots, durable background jobs, watchlists, and alerts persist in SQLite (`orbitguard_history.db`) across restarts.
+- **Covariance & $P_c$:** TLE-only runs report `Pc = UNAVAILABLE` unless validated 3×3/6×6 covariances (e.g., via CCSDS CDM) or explicit opt-in parametric sensitivity are supplied.
 
 ---
 
 ## Tech stack
 
-Python · FastAPI · sgp4 · NumPy · React · Vite · Three.js · CelesTrak (data source)
-## Many More to come !!! Stay Tuned !!!!!
+Python · FastAPI · sgp4 · NumPy · SciPy · SQLite · React · Vite · Docker · GitHub Actions · CelesTrak (data source)

@@ -249,82 +249,67 @@ def _closest_approach(
 MIN_MEANINGFUL_DISTANCE_KM = config.MIN_MEANINGFUL_DISTANCE_KM  # below this, treat as "same physical object" not a real conjunction
 
 
+def _generate_spatial_hash_candidates_array(
+    obj_list: List[PropagatedObject],
+    threshold_km: float,
+    refine_tca: bool,
+    cancel_event=None,
+) -> np.ndarray:
+    """
+    Exact padded 3D spatial-temporal candidate generation for large catalogs.
+
+    Uses `scipy.spatial.cKDTree.query_pairs(r=threshold_km + substep_reach_km)`
+    at each shared timestep, deduplicated via packed int64 keys. By the triangle
+    inequality, any pair whose true (possibly sub-step) miss distance is
+    <= `threshold_km` must lie within `r` at the nearest discrete sample,
+    guaranteeing zero false negatives under the `substep_reach_km` closing-speed bound.
+    """
+    from scipy.spatial import cKDTree
+
+    n_objs = len(obj_list)
+    if n_objs < 2:
+        return np.empty((0, 2), dtype=np.int64)
+    t_offsets = obj_list[0].t_offsets
+    n_steps = len(t_offsets)
+    dt_step = float(np.median(np.diff(t_offsets))) if n_steps > 1 else 60.0
+    substep_reach_km = max(50.0, 12.0 * dt_step) if refine_tca else 0.0
+    radius_km = max(1.0, float(threshold_km) + substep_reach_km)
+
+    pos_stack = np.stack([o.positions_km for o in obj_list], axis=0)
+    chunks: List[np.ndarray] = []
+
+    for t_idx in range(n_steps):
+        if cancel_event is not None and (t_idx & 15) == 0 and cancel_event.is_set():
+            raise RuntimeError("Screening job cancelled during spatial candidate generation.")
+        pts = pos_stack[:, t_idx, :]
+        valid_indices = np.flatnonzero(np.all(np.isfinite(pts), axis=1))
+        if len(valid_indices) < 2:
+            continue
+
+        pairs = cKDTree(pts[valid_indices]).query_pairs(r=radius_km, output_type="ndarray")
+        if len(pairs):
+            ia = valid_indices[pairs[:, 0]].astype(np.int64)
+            ib = valid_indices[pairs[:, 1]].astype(np.int64)
+            lo = np.minimum(ia, ib)
+            hi = np.maximum(ia, ib)
+            chunks.append(lo * n_objs + hi)
+
+    if not chunks:
+        return np.empty((0, 2), dtype=np.int64)
+    uniq = np.unique(np.concatenate(chunks))
+    return np.column_stack((uniq // n_objs, uniq % n_objs))
+
+
 def _generate_spatial_hash_candidates(
     obj_list: List[PropagatedObject],
     threshold_km: float,
     refine_tca: bool,
     cancel_event=None,
 ) -> List[Tuple[int, int]]:
-    """
-    Exact padded 3D spatial-temporal voxel hashing for large catalogs (N >= 150).
-
-    Divides 3D TEME space at each timestep into cubic voxels of side
-    `cell_size = threshold_km + substep_reach_km`. By the triangle inequality,
-    any pair whose true (possibly sub-step) miss distance is <= `threshold_km`
-    must occupy the same or an adjacent (|dx|,|dy|,|dz| <= 1) voxel at the
-    nearest discrete sample, guaranteeing zero false negatives under the
-    `substep_reach_km` closing-speed bound.
-    """
-    n_objs = len(obj_list)
-    if n_objs < 2:
-        return []
-    t_offsets = obj_list[0].t_offsets
-    n_steps = len(t_offsets)
-    dt_step = float(np.median(np.diff(t_offsets))) if n_steps > 1 else 60.0
-    substep_reach_km = max(50.0, 12.0 * dt_step) if refine_tca else 0.0
-    cell_size = max(1.0, float(threshold_km) + substep_reach_km)
-
-    # Stack valid positions into (N, n_steps, 3)
-    pos_stack = np.stack([o.positions_km for o in obj_list], axis=0)
-    candidate_pairs: set[Tuple[int, int]] = set()
-    neighbor_offsets = [
-        (dx, dy, dz)
-        for dx in (-1, 0, 1)
-        for dy in (-1, 0, 1)
-        for dz in (-1, 0, 1)
-    ]
-
-    for t_idx in range(n_steps):
-        if cancel_event is not None and (t_idx & 31) == 0 and cancel_event.is_set():
-            raise RuntimeError("Screening job cancelled during spatial voxel hashing.")
-        pts = pos_stack[:, t_idx, :]
-        valid_mask = np.all(np.isfinite(pts), axis=1)
-        valid_indices = np.flatnonzero(valid_mask)
-        if len(valid_indices) < 2:
-            continue
-
-        cells = np.floor(pts[valid_indices] / cell_size).astype(np.int64)
-        grid: Dict[Tuple[int, int, int], List[int]] = {}
-        for pos_i, obj_idx in enumerate(valid_indices):
-            key = (int(cells[pos_i, 0]), int(cells[pos_i, 1]), int(cells[pos_i, 2]))
-            bucket = grid.get(key)
-            if bucket is None:
-                grid[key] = [int(obj_idx)]
-            else:
-                bucket.append(int(obj_idx))
-
-        for (cx, cy, cz), members in grid.items():
-            # Pairs within the same cell
-            m_len = len(members)
-            if m_len > 1:
-                for a_pos in range(m_len):
-                    ia = members[a_pos]
-                    for b_pos in range(a_pos + 1, m_len):
-                        ib = members[b_pos]
-                        candidate_pairs.add((ia, ib) if ia < ib else (ib, ia))
-            # Pairs with neighboring cells (only check half-space or deduplicate via ordered pair)
-            for dx, dy, dz in neighbor_offsets:
-                if dx == 0 and dy == 0 and dz == 0:
-                    continue
-                nb = grid.get((cx + dx, cy + dy, cz + dz))
-                if not nb:
-                    continue
-                for ia in members:
-                    for ib in nb:
-                        if ia < ib:
-                            candidate_pairs.add((ia, ib))
-
-    return sorted(candidate_pairs)
+    arr = _generate_spatial_hash_candidates_array(
+        obj_list, threshold_km=threshold_km, refine_tca=refine_tca, cancel_event=cancel_event
+    )
+    return [(int(r[0]), int(r[1])) for r in arr]
 
 
 def find_conjunctions(
@@ -370,12 +355,73 @@ def find_conjunctions(
                     satrec_cache[key] = None
 
     if use_radial_prefilter and use_spatial_hash and len(obj_list) >= 150:
-        pair_iter = (
-            (obj_list[i], obj_list[j])
-            for i, j in _generate_spatial_hash_candidates(
-                obj_list, threshold_km=threshold_km, refine_tca=refine_tca, cancel_event=cancel_event
-            )
+        cand_arr = _generate_spatial_hash_candidates_array(
+            obj_list, threshold_km=threshold_km, refine_tca=refine_tca, cancel_event=cancel_event
         )
+        # Vectorized radial-band, 3D AABB, and chunked coarse-distance pre-screening
+        # to avoid per-pair Python overhead on dense LEO/Starlink shells while
+        # preserving exact refinement completeness.
+        if len(cand_arr):
+            rmin_arr = np.array([radial_bounds[o.record.norad_id][0] for o in obj_list], dtype=np.float64)
+            rmax_arr = np.array([radial_bounds[o.record.norad_id][1] for o in obj_list], dtype=np.float64)
+            amin_arr = np.stack([aabb_bounds[o.record.norad_id][0] for o in obj_list], axis=0)
+            amax_arr = np.stack([aabb_bounds[o.record.norad_id][1] for o in obj_list], axis=0)
+
+            ia_all, ib_all = cand_arr[:, 0], cand_arr[:, 1]
+            valid_rb = (~np.isnan(rmin_arr[ia_all])) & (~np.isnan(rmin_arr[ib_all]))
+            rb_ok = (rmin_arr[ia_all] - rmax_arr[ib_all] <= threshold_km) & (
+                rmin_arr[ib_all] - rmax_arr[ia_all] <= threshold_km
+            )
+            aabb_ok = np.all(amin_arr[ia_all] - amax_arr[ib_all] <= threshold_km, axis=1) & np.all(
+                amin_arr[ib_all] - amax_arr[ia_all] <= threshold_km, axis=1
+            )
+            cand_arr = cand_arr[valid_rb & rb_ok & aabb_ok]
+
+        if len(cand_arr):
+            pos_stack = np.stack([o.positions_km for o in obj_list], axis=0)
+            vel_stack = np.stack([o.velocities_kmps for o in obj_list], axis=0)
+            t_offsets = obj_list[0].t_offsets
+            dt_step = float(np.median(np.diff(t_offsets))) if len(t_offsets) > 1 else 60.0
+            kept_chunks: List[np.ndarray] = []
+            chunk_size = 4096
+            for start_i in range(0, len(cand_arr), chunk_size):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("Screening job cancelled during conjunction screening.")
+                batch = cand_arr[start_i : start_i + chunk_size]
+                ia_b, ib_b = batch[:, 0], batch[:, 1]
+                diff = pos_stack[ia_b] - pos_stack[ib_b]
+                sq_d = np.einsum("ijk,ijk->ij", diff, diff)
+                valid_row = ~np.all(np.isnan(sq_d), axis=1)
+                if not np.any(valid_row):
+                    continue
+                batch = batch[valid_row]
+                sq_d = sq_d[valid_row]
+                ia_b, ib_b = batch[:, 0], batch[:, 1]
+                if refine_tca:
+                    v_rel = vel_stack[ia_b] - vel_stack[ib_b]
+                    r_dot_v = np.einsum("ijk,ijk->ij", diff, v_rel)
+                    v2 = np.einsum("ijk,ijk->ij", v_rel, v_rel)
+                    dt_star = np.clip(
+                        np.where(v2 > 1e-12, -r_dot_v / np.maximum(v2, 1e-12), 0.0),
+                        -dt_step,
+                        dt_step,
+                    )
+                    d_lin_sq = np.maximum(sq_d + 2.0 * r_dot_v * dt_star + v2 * (dt_star ** 2), 0.0)
+                    min_d_lin = np.sqrt(np.nanmin(d_lin_sq, axis=1))
+                    accel_margin_km = max(15.0, 0.5 * 0.015 * (dt_step ** 2))
+                    keep_mask = min_d_lin <= (threshold_km + accel_margin_km)
+                else:
+                    min_dist = np.sqrt(np.nanmin(sq_d, axis=1))
+                    keep_mask = min_dist <= threshold_km
+                if np.any(keep_mask):
+                    kept_chunks.append(batch[keep_mask])
+            if kept_chunks:
+                kept_arr = np.vstack(kept_chunks)
+                pair_iter = ((obj_list[i], obj_list[j]) for i, j in kept_arr.tolist())
+            else:
+                pair_iter = iter(())
+        else:
+            pair_iter = iter(())
     else:
         pair_iter = combinations(obj_list, 2)
 
