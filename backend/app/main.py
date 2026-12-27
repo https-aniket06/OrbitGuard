@@ -61,6 +61,8 @@ from .models import (
     ScreenedObjectPosition,
     ScreeningJobStatus,
     TLERecord,
+    TelemetryCatalogResponse,
+    TelemetryStatusResponse,
     WatchlistCreateRequest,
     WatchlistRecord,
     WatchlistScreeningResult,
@@ -71,9 +73,11 @@ from .propagator import PropagatedObject, propagate_all, propagate_at_offset, pr
 from .risk_scoring import score_all
 from .tle_fetcher import (
     TLEFetchError,
+    get_telemetry_status,
     get_tles,
     get_tles_with_provenance,
     parse_tle_epoch,
+    refresh_telemetry,
     tle_age_hours,
 )
 
@@ -171,6 +175,45 @@ def list_tles(group: str = config.DEFAULT_GROUP, use_sample_data: bool = False) 
         return get_tles(group=group, use_sample_data=use_sample_data)
     except TLEFetchError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/telemetry/status", response_model=TelemetryStatusResponse, dependencies=[Depends(require_api_key)])
+def telemetry_status(
+    group: str = config.DEFAULT_GROUP,
+    use_sample_data: bool = False,
+) -> TelemetryStatusResponse:
+    return get_telemetry_status(group=group, use_sample_data=use_sample_data)
+
+
+@app.post("/api/telemetry/refresh", response_model=TelemetryCatalogResponse, dependencies=[Depends(require_api_key)])
+def telemetry_refresh(
+    group: str = config.DEFAULT_GROUP,
+    use_sample_data: bool = False,
+    force_refresh: bool = True,
+) -> TelemetryCatalogResponse:
+    records, status_resp = refresh_telemetry(
+        group=group,
+        use_sample_data=use_sample_data,
+        force_refresh=force_refresh,
+    )
+    return TelemetryCatalogResponse(telemetry=status_resp, records=records)
+
+
+@app.get("/api/telemetry/catalog", response_model=TelemetryCatalogResponse, dependencies=[Depends(require_api_key)])
+def telemetry_catalog(
+    group: str = config.DEFAULT_GROUP,
+    use_sample_data: bool = False,
+) -> TelemetryCatalogResponse:
+    try:
+        records, _ = get_tles_with_provenance(
+            group=group,
+            use_sample_data=use_sample_data,
+            force_refresh=False,
+        )
+    except TLEFetchError:
+        records = []
+    status_resp = get_telemetry_status(group=group, use_sample_data=use_sample_data)
+    return TelemetryCatalogResponse(telemetry=status_resp, records=records)
 
 
 def _enrich_events(

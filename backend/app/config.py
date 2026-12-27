@@ -31,6 +31,10 @@ DEFAULT_GROUP = os.environ.get("ORBITGUARD_GROUP", "stations")
 
 # How long a cached TLE file is considered fresh before re-fetching.
 CACHE_TTL_SECONDS = int(os.environ.get("ORBITGUARD_CACHE_TTL", 60 * 60 * 3))  # 3h
+TELEMETRY_REFRESH_SECONDS = int(os.environ.get("ORBITGUARD_TELEMETRY_REFRESH_SECONDS", 60 * 15))  # 15m
+TELEMETRY_CONNECT_TIMEOUT = float(os.environ.get("ORBITGUARD_TELEMETRY_CONNECT_TIMEOUT", 5.0))
+TELEMETRY_READ_TIMEOUT = float(os.environ.get("ORBITGUARD_TELEMETRY_READ_TIMEOUT", 15.0))
+TELEMETRY_COOLDOWN_SECONDS = int(os.environ.get("ORBITGUARD_TELEMETRY_COOLDOWN_SECONDS", 300))  # 5m on 403/429
 
 # TLEs older than this at assessment time are flagged as stale.
 STALE_TLE_THRESHOLD_HOURS = float(os.environ.get("ORBITGUARD_STALE_TLE_HOURS", 48.0))
@@ -74,7 +78,10 @@ API_KEY = os.environ.get("ORBITGUARD_API_KEY", "").strip()
 MAX_CDM_BYTES = int(os.environ.get("ORBITGUARD_MAX_CDM_BYTES", 524288))  # 512 KB
 RATE_LIMIT_PER_MIN = int(os.environ.get("ORBITGUARD_RATE_LIMIT_PER_MIN", 120))
 
-_DEFAULT_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+_DEFAULT_ORIGINS = (
+    "http://localhost:5173,http://127.0.0.1:5173,"
+    "http://localhost:5174,http://127.0.0.1:5174"
+)
 _RAW_ORIGINS = os.environ.get("ORBITGUARD_CORS_ORIGINS", _DEFAULT_ORIGINS)
 FRONTEND_ORIGINS = [o.strip() for o in _RAW_ORIGINS.split(",") if o.strip()]
 

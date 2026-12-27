@@ -215,6 +215,25 @@ _MIGRATIONS: List[Tuple[int, str, str]] = [
             ON notifications(owner_scope, status, created_at_iso);
         """,
     ),
+    (
+        4,
+        "telemetry_state_table",
+        """
+        CREATE TABLE IF NOT EXISTS telemetry_state (
+            group_name TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            source TEXT NOT NULL,
+            fetched_at_iso TEXT,
+            last_successful_fetch_iso TEXT,
+            record_count INTEGER NOT NULL DEFAULT 0,
+            freshness_seconds REAL,
+            error_code TEXT,
+            error_message TEXT,
+            cooldown_until_iso TEXT,
+            updated_at_iso TEXT NOT NULL
+        );
+        """,
+    ),
 ]
 
 

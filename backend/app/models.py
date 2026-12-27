@@ -567,3 +567,27 @@ class WatchlistScreeningResult(BaseModel):
     alerts_updated: int
     email_delivery_status: str
     provenance: DataProvenance
+
+
+class TelemetryStatusResponse(BaseModel):
+    """Structured telemetry connection, freshness, and upstream error state."""
+
+    group: str
+    source: str
+    status: str  # LIVE | CACHED | SAMPLE | STALE | OFFLINE | ERROR
+    fetched_at: Optional[str] = None
+    last_successful_fetch: Optional[str] = None
+    record_count: int = 0
+    freshness_seconds: Optional[float] = None
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    sample_data_available: bool = False
+    refresh_interval_seconds: int = config.TELEMETRY_REFRESH_SECONDS
+    cooldown_remaining_seconds: Optional[float] = None
+
+
+class TelemetryCatalogResponse(BaseModel):
+    """Telemetry status paired with the validated TLE records."""
+
+    telemetry: TelemetryStatusResponse
+    records: List[TLERecord] = Field(default_factory=list)

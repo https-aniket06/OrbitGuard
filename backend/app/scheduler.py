@@ -12,13 +12,14 @@ Policy:
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Optional
 
-from . import jobs_store, migrations, monitoring
+from . import config, jobs_store, migrations, monitoring, tle_fetcher
 from .logging_utils import get_logger
 from .models import ScreeningJobStatus
 
@@ -32,6 +33,7 @@ class WatchlistScheduler:
         self._thread: Optional[threading.Thread] = None
         self._run_lock = threading.Lock()
         self._active_watchlists: set[str] = set()
+        self._last_telemetry_check_mono: float = 0.0
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -45,9 +47,24 @@ class WatchlistScheduler:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
+    def _maybe_refresh_telemetry(self) -> None:
+        now_mono = time.monotonic()
+        if (now_mono - self._last_telemetry_check_mono) < config.TELEMETRY_REFRESH_SECONDS:
+            return
+        self._last_telemetry_check_mono = now_mono
+        try:
+            tle_fetcher.refresh_telemetry(
+                group=config.DEFAULT_GROUP,
+                use_sample_data=False,
+                force_refresh=False,
+            )
+        except Exception as exc:
+            logger.warning("Background telemetry refresh failed", extra={"error_type": type(exc).__name__})
+
     def _loop(self) -> None:
         while not self._stop_event.is_set():
             try:
+                self._maybe_refresh_telemetry()
                 self.run_due_once()
             except Exception as exc:
                 logger.error("Scheduler tick failed", extra={"error_type": type(exc).__name__})
