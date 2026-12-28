@@ -13,6 +13,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 CACHE_DIR = DATA_DIR / "cache"
 SAMPLE_TLE_FILE = DATA_DIR / "sample_tles.txt"
+SNAPSHOT_TLE_FILE = DATA_DIR / "snapshot_tles.txt"
+SNAPSHOT_DATE = "2026-12-27"
 HISTORY_DB_PATH = Path(
     os.environ.get("ORBITGUARD_DB_PATH", str(DATA_DIR / "orbitguard_history.db"))
 )

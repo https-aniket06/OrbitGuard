@@ -98,6 +98,7 @@ export function runConjunctionPipeline({
   windowHours = 72,
   stepSeconds = 60,
   useSampleData = false,
+  useSnapshotData = false,
   forceRefresh = false,
   allowAssumedSigma = false,
   assumedSigmaKm = null,
@@ -109,6 +110,7 @@ export function runConjunctionPipeline({
     window_hours: Number(windowHours),
     step_seconds: Number(stepSeconds),
     use_sample_data: Boolean(useSampleData),
+    use_snapshot_data: Boolean(useSnapshotData),
     force_refresh: Boolean(forceRefresh),
     allow_assumed_sigma: Boolean(allowAssumedSigma),
   };
@@ -130,6 +132,7 @@ export function startScreeningJob({
   windowHours = 72,
   stepSeconds = 60,
   useSampleData = false,
+  useSnapshotData = false,
   forceRefresh = false,
   allowAssumedSigma = false,
   assumedSigmaKm = null,
@@ -141,6 +144,7 @@ export function startScreeningJob({
     window_hours: Number(windowHours),
     step_seconds: Number(stepSeconds),
     use_sample_data: Boolean(useSampleData),
+    use_snapshot_data: Boolean(useSnapshotData),
     force_refresh: Boolean(forceRefresh),
     allow_assumed_sigma: Boolean(allowAssumedSigma),
   };
@@ -327,6 +331,21 @@ export function getOrbitPositions({ runId, tOffsetHours = 0 }) {
 }
 
 /**
+ * GET /api/orbits/track?run_id=...&norad_id_a=...&norad_id_b=...
+ * Read-only SGP4 arcs (1 orbital period, 30s steps) + TCA ±5 min separation (1s steps).
+ */
+export function getOrbitTrack({ runId, noradIdA, noradIdB, tcaIso = null, includeTracked = true }) {
+  const params = new URLSearchParams({
+    run_id: String(runId),
+    norad_id_a: String(noradIdA),
+    norad_id_b: String(noradIdB),
+    include_tracked: String(Boolean(includeTracked)),
+  });
+  if (tcaIso) params.set("tca_iso", String(tcaIso));
+  return request(`/api/orbits/track?${params}`, { timeoutMs: 30_000 });
+}
+
+/**
  * GET /api/history/compare?norad_id_a=...&norad_id_b=...
  */
 export function comparePairAssessments({ noradIdA, noradIdB }) {
@@ -341,10 +360,11 @@ export function comparePairAssessments({ noradIdA, noradIdB }) {
  * GET /api/tles?group=...&use_sample_data=...
  * -> [{ name, norad_id, line1, line2 }]
  */
-export function getTles({ group = "stations", useSampleData = false } = {}) {
+export function getTles({ group = "stations", useSampleData = false, useSnapshotData = false } = {}) {
   const params = new URLSearchParams({
     group,
     use_sample_data: String(Boolean(useSampleData)),
+    use_snapshot_data: String(Boolean(useSnapshotData)),
   });
   return request(`/api/tles?${params}`, { timeoutMs: 30_000 });
 }
@@ -404,21 +424,26 @@ export function listNotifications() {
   return request("/api/notifications", { timeoutMs: 15_000 });
 }
 
-export function getTelemetryStatus({ group = "stations", useSampleData = false } = {}, options = {}) {
-  const params = new URLSearchParams({
-    group,
-    use_sample_data: String(Boolean(useSampleData)),
-  });
-  return request(`/api/telemetry/status?${params.toString()}`, { timeoutMs: 10_000, ...options });
-}
-
-export function refreshTelemetry(
-  { group = "stations", useSampleData = false, forceRefresh = true } = {},
+export function getTelemetryStatus(
+  { group = "stations", useSampleData = false, useSnapshotData = false } = {},
   options = {},
 ) {
   const params = new URLSearchParams({
     group,
     use_sample_data: String(Boolean(useSampleData)),
+    use_snapshot_data: String(Boolean(useSnapshotData)),
+  });
+  return request(`/api/telemetry/status?${params.toString()}`, { timeoutMs: 10_000, ...options });
+}
+
+export function refreshTelemetry(
+  { group = "stations", useSampleData = false, useSnapshotData = false, forceRefresh = true } = {},
+  options = {},
+) {
+  const params = new URLSearchParams({
+    group,
+    use_sample_data: String(Boolean(useSampleData)),
+    use_snapshot_data: String(Boolean(useSnapshotData)),
     force_refresh: String(Boolean(forceRefresh)),
   });
   return request(`/api/telemetry/refresh?${params.toString()}`, {
@@ -428,10 +453,14 @@ export function refreshTelemetry(
   });
 }
 
-export function getTelemetryCatalog({ group = "stations", useSampleData = false } = {}, options = {}) {
+export function getTelemetryCatalog(
+  { group = "stations", useSampleData = false, useSnapshotData = false } = {},
+  options = {},
+) {
   const params = new URLSearchParams({
     group,
     use_sample_data: String(Boolean(useSampleData)),
+    use_snapshot_data: String(Boolean(useSnapshotData)),
   });
   return request(`/api/telemetry/catalog?${params.toString()}`, { timeoutMs: 20_000, ...options });
 }

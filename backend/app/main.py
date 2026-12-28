@@ -27,7 +27,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from . import assistant, config, dimensions, history, jobs_store, migrations, monitoring
+from . import assistant, config, dimensions, frames, history, jobs_store, migrations, monitoring
 from .cdm_parser import CDMParseError, parse_and_evaluate_cdm
 from .conjunction import find_conjunctions
 from .dimensions import SpacecraftDimension
@@ -55,6 +55,7 @@ from .models import (
     ManeuverSimulationResponse,
     MonitoringAlertRecord,
     NotificationRecord,
+    OrbitTrackResponse,
     PairEvolutionResponse,
     ProbabilityAssessment,
     ProbabilityEvaluationRequest,
@@ -69,7 +70,7 @@ from .models import (
     WatchlistUpdateRequest,
 )
 from .probability import assess_conjunction_probability
-from .propagator import PropagatedObject, propagate_all, propagate_at_offset, propagate_object
+from .propagator import PropagatedObject, build_satrec, propagate_all, propagate_at_offset, propagate_object
 from .risk_scoring import score_all
 from .tle_fetcher import (
     TLEFetchError,
@@ -166,13 +167,23 @@ def health() -> HealthResponse:
         status="ok",
         version=app.version,
         sample_data_available=config.SAMPLE_TLE_FILE.exists(),
+        snapshot_data_available=config.SNAPSHOT_TLE_FILE.exists(),
+        snapshot_date=config.SNAPSHOT_DATE,
     )
 
 
 @app.get("/api/tles", response_model=list[TLERecord], dependencies=[Depends(require_api_key)])
-def list_tles(group: str = config.DEFAULT_GROUP, use_sample_data: bool = False) -> list[TLERecord]:
+def list_tles(
+    group: str = config.DEFAULT_GROUP,
+    use_sample_data: bool = False,
+    use_snapshot_data: bool = False,
+) -> list[TLERecord]:
     try:
-        return get_tles(group=group, use_sample_data=use_sample_data)
+        return get_tles(
+            group=group,
+            use_sample_data=use_sample_data,
+            use_snapshot_data=use_snapshot_data,
+        )
     except TLEFetchError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
@@ -181,8 +192,13 @@ def list_tles(group: str = config.DEFAULT_GROUP, use_sample_data: bool = False) 
 def telemetry_status(
     group: str = config.DEFAULT_GROUP,
     use_sample_data: bool = False,
+    use_snapshot_data: bool = False,
 ) -> TelemetryStatusResponse:
-    return get_telemetry_status(group=group, use_sample_data=use_sample_data)
+    return get_telemetry_status(
+        group=group,
+        use_sample_data=use_sample_data,
+        use_snapshot_data=use_snapshot_data,
+    )
 
 
 @app.post("/api/telemetry/refresh", response_model=TelemetryCatalogResponse, dependencies=[Depends(require_api_key)])
@@ -190,11 +206,13 @@ def telemetry_refresh(
     group: str = config.DEFAULT_GROUP,
     use_sample_data: bool = False,
     force_refresh: bool = True,
+    use_snapshot_data: bool = False,
 ) -> TelemetryCatalogResponse:
     records, status_resp = refresh_telemetry(
         group=group,
         use_sample_data=use_sample_data,
         force_refresh=force_refresh,
+        use_snapshot_data=use_snapshot_data,
     )
     return TelemetryCatalogResponse(telemetry=status_resp, records=records)
 
@@ -203,16 +221,22 @@ def telemetry_refresh(
 def telemetry_catalog(
     group: str = config.DEFAULT_GROUP,
     use_sample_data: bool = False,
+    use_snapshot_data: bool = False,
 ) -> TelemetryCatalogResponse:
     try:
         records, _ = get_tles_with_provenance(
             group=group,
             use_sample_data=use_sample_data,
             force_refresh=False,
+            use_snapshot_data=use_snapshot_data,
         )
     except TLEFetchError:
         records = []
-    status_resp = get_telemetry_status(group=group, use_sample_data=use_sample_data)
+    status_resp = get_telemetry_status(
+        group=group,
+        use_sample_data=use_sample_data,
+        use_snapshot_data=use_snapshot_data,
+    )
     return TelemetryCatalogResponse(telemetry=status_resp, records=records)
 
 
@@ -407,6 +431,7 @@ def _execute_screening_pipeline(
         group=req.group,
         use_sample_data=req.use_sample_data,
         force_refresh=req.force_refresh,
+        use_snapshot_data=req.use_snapshot_data,
     )
     if not records:
         raise TLEFetchError("No TLE records available to screen.")
@@ -655,6 +680,180 @@ def get_orbit_positions(run_id: str, t_offset_hours: float = 0.0) -> List[Screen
             )
         )
     return out
+
+
+def _orbital_period_seconds(record: TLERecord, satrec) -> float:
+    """Derive nominal orbital period (seconds) from TLE mean motion (rev/day)."""
+    try:
+        # Line 2 columns 53-63 (0-indexed 52:63): mean motion in revolutions per day
+        rev_per_day = float(record.line2[52:63].strip())
+        if rev_per_day > 0:
+            return max(600.0, min(86400.0 * 2.0, 86400.0 / rev_per_day))
+    except (ValueError, IndexError):
+        pass
+    try:
+        # satrec.no_kozai is rad/min
+        no = float(getattr(satrec, "no_kozai", 0.0))
+        if no > 0:
+            return max(600.0, min(86400.0 * 2.0, (2.0 * np.pi / no) * 60.0))
+    except Exception:
+        pass
+    return 5400.0
+
+
+def _sample_arc_around_tca(
+    record: TLERecord,
+    satrec,
+    start: datetime,
+    tca_offset_s: float,
+    period_s: float,
+    step_s: float = 30.0,
+) -> tuple[List[float], List[List[float]]]:
+    """Sample one full orbital period centered on TCA, guaranteed to include offset 0.0."""
+    half = period_s / 2.0
+    neg_steps = np.arange(-step_s, -half - step_s * 0.5, -step_s)[::-1]
+    pos_steps = np.arange(step_s, half + step_s * 0.5, step_s)
+    rel_offsets = np.concatenate([neg_steps, np.array([0.0]), pos_steps])
+    out_t: List[float] = []
+    out_pos: List[List[float]] = []
+    for dt_s in rel_offsets:
+        res = propagate_at_offset(record, start, tca_offset_s + float(dt_s), satrec=satrec)
+        if res is None:
+            continue
+        pos, _ = res
+        if np.any(np.isnan(pos)):
+            continue
+        out_t.append(round(float(dt_s), 2))
+        out_pos.append([round(float(x), 3) for x in pos])
+    return out_t, out_pos
+
+
+@app.get("/api/orbits/track", response_model=OrbitTrackResponse, dependencies=[Depends(require_api_key)])
+def get_orbit_track(
+    run_id: str,
+    norad_id_a: str,
+    norad_id_b: str,
+    tca_iso: Optional[str] = None,
+    include_tracked: bool = True,
+) -> OrbitTrackResponse:
+    """
+    Read-only endpoint returning exact SGP4 orbital arcs (1 orbital period,
+    30 s steps) and TCA ±5 min separation curve (1 s steps, including exact
+    TCA) using the exact archived TLEs of `run_id`.
+    """
+    detail = history.get_run_detail(run_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"Historical run '{run_id}' not found.")
+    tles = history.get_run_tles(run_id)
+    by_id = {r.norad_id: r for r in tles}
+    rec_a = by_id.get(str(norad_id_a))
+    rec_b = by_id.get(str(norad_id_b))
+    if rec_a is None or rec_b is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"NORAD ID(s) not found in run '{run_id}': {norad_id_a}, {norad_id_b}.",
+        )
+
+    start = datetime.fromisoformat(detail.summary.generated_at_iso)
+    matched_event = next(
+        (
+            e
+            for e in detail.events
+            if (e.norad_id_a == str(norad_id_a) and e.norad_id_b == str(norad_id_b))
+            or (e.norad_id_a == str(norad_id_b) and e.norad_id_b == str(norad_id_a))
+        ),
+        None,
+    )
+
+    resolved_tca_iso = tca_iso or (matched_event.closest_approach_iso if matched_event else None)
+    if not resolved_tca_iso:
+        raise HTTPException(
+            status_code=400,
+            detail="tca_iso is required when the NORAD pair is not listed in the run's events.",
+        )
+
+    tca_dt = datetime.fromisoformat(resolved_tca_iso)
+    if tca_dt.tzinfo is None:
+        tca_dt = tca_dt.replace(tzinfo=timezone.utc)
+    tca_offset_s = (tca_dt - start).total_seconds()
+    gmst_val = float(frames.gmst_rad(tca_dt))
+
+    sat_a = build_satrec(rec_a)
+    sat_b = build_satrec(rec_b)
+    period_a = _orbital_period_seconds(rec_a, sat_a)
+    period_b = _orbital_period_seconds(rec_b, sat_b)
+
+    arc_t_a, arc_pos_a = _sample_arc_around_tca(rec_a, sat_a, start, tca_offset_s, period_a, step_s=30.0)
+    arc_t_b, arc_pos_b = _sample_arc_around_tca(rec_b, sat_b, start, tca_offset_s, period_b, step_s=30.0)
+
+    # Exact separation curve: TCA ± 5 min (±300 s) at 1 s steps, including 0.0 s
+    sep_t: List[float] = []
+    sep_d: List[float] = []
+    for dt_s in range(-300, 301, 1):
+        res_a = propagate_at_offset(rec_a, start, tca_offset_s + float(dt_s), satrec=sat_a)
+        res_b = propagate_at_offset(rec_b, start, tca_offset_s + float(dt_s), satrec=sat_b)
+        if res_a is None or res_b is None:
+            continue
+        pos_a, _ = res_a
+        pos_b, _ = res_b
+        if np.any(np.isnan(pos_a)) or np.any(np.isnan(pos_b)):
+            continue
+        dist = float(np.linalg.norm(pos_a - pos_b))
+        sep_t.append(float(dt_s))
+        sep_d.append(round(dist, 4))
+
+    if not sep_d:
+        raise HTTPException(status_code=500, detail="Could not propagate separation curve for this pair.")
+
+    min_idx = int(np.argmin(sep_d))
+    min_dist = float(sep_d[min_idx])
+    min_off = float(sep_t[min_idx])
+    reported_miss = float(matched_event.miss_distance_km) if matched_event is not None else None
+    mismatch = round(abs(min_dist - reported_miss), 4) if reported_miss is not None else None
+
+    tracked: List[ScreenedObjectPosition] = []
+    if include_tracked:
+        for rec in tles:
+            res = propagate_at_offset(rec, start, tca_offset_s)
+            if res is None:
+                continue
+            pos, _ = res
+            if np.any(np.isnan(pos)):
+                continue
+            alt_km = float(np.linalg.norm(pos) - config.EARTH_RADIUS_KM)
+            tracked.append(
+                ScreenedObjectPosition(
+                    norad_id=rec.norad_id,
+                    name=rec.name,
+                    position_km=[round(float(x), 3) for x in pos],
+                    altitude_km=round(alt_km, 2),
+                )
+            )
+
+    return OrbitTrackResponse(
+        run_id=run_id,
+        norad_id_a=rec_a.norad_id,
+        object_a=rec_a.name,
+        period_a_seconds=round(period_a, 2),
+        norad_id_b=rec_b.norad_id,
+        object_b=rec_b.name,
+        period_b_seconds=round(period_b, 2),
+        tca_iso=tca_dt.isoformat(),
+        tca_offset_seconds=round(tca_offset_s, 3),
+        gmst_rad_at_tca=gmst_val,
+        arc_step_seconds=30.0,
+        arc_t_offsets_from_tca_s_a=arc_t_a,
+        arc_positions_a_km=arc_pos_a,
+        arc_t_offsets_from_tca_s_b=arc_t_b,
+        arc_positions_b_km=arc_pos_b,
+        separation_t_offsets_from_tca_s=sep_t,
+        separation_distances_km=sep_d,
+        separation_min_km=round(min_dist, 4),
+        separation_min_offset_s=min_off,
+        reported_miss_distance_km=reported_miss,
+        min_mismatch_km=mismatch,
+        tracked_positions_at_tca=tracked,
+    )
 
 
 @app.post("/api/probability/evaluate", response_model=ProbabilityAssessment, dependencies=[Depends(require_api_key)])

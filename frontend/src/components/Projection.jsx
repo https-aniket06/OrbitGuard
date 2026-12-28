@@ -158,17 +158,19 @@ function RadarView({ events, objectPositions, focus, onSelect, mode }) {
       {/* Real data callout for focused conjunction */}
       {focus && Array.isArray(focus.position_a_km) ? (
         <g className="projection-callout" transform="translate(22 38)">
-          <text>{focus.object_a} × {focus.object_b}</text>
-          <tspan x="0" dy="16">
-            NORAD {focus.norad_id_a} / {focus.norad_id_b} · {focus.urgency.toUpperCase()}
-          </tspan>
-          <tspan x="0" dy="16" className={focus.urgency === "Critical" ? "callout-danger" : ""}>
-            3D MISS {fmt(focus.miss_distance_km, 3)} KM · REL {fmt(focus.relative_velocity_kmps, 2)} KM/S
-          </tspan>
-          <tspan x="0" dy="16">
-            TCA {isoTime(focus.closest_approach_iso)}Z · Z_A={fmt(focus.position_a_km[2] ?? 0, 1)} km
-            {Array.isArray(focus.position_b_km) ? ` · ΔZ=${fmt(Math.abs((focus.position_a_km[2] ?? 0) - (focus.position_b_km[2] ?? 0)), 1)} km` : ""}
-          </tspan>
+          <text>
+            {focus.object_a} × {focus.object_b}
+            <tspan x="0" dy="16">
+              NORAD {focus.norad_id_a} / {focus.norad_id_b} · {focus.urgency.toUpperCase()}
+            </tspan>
+            <tspan x="0" dy="16" className={focus.urgency === "Critical" ? "callout-danger" : ""}>
+              3D MISS {fmt(focus.miss_distance_km, 3)} KM · REL {fmt(focus.relative_velocity_kmps, 2)} KM/S
+            </tspan>
+            <tspan x="0" dy="16">
+              TCA {isoTime(focus.closest_approach_iso)}Z · Z_A={fmt(focus.position_a_km[2] ?? 0, 1)} km
+              {Array.isArray(focus.position_b_km) ? ` · ΔZ=${fmt(Math.abs((focus.position_a_km[2] ?? 0) - (focus.position_b_km[2] ?? 0)), 1)} km` : ""}
+            </tspan>
+          </text>
         </g>
       ) : null}
 

@@ -82,7 +82,7 @@ export default function DeckHeader({ health, utc, events, useSampleData, telemet
             <i /> {statusLabel}
           </span>
           <span>
-            TEAM <b>THE BIT BUSTERS</b>
+            TEAM: <b>MERAKI PRIME</b>
           </span>
           <span className="utc-clock">
             <Clock3 size={14} /> {utc} UTC

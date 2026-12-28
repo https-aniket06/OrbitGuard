@@ -111,6 +111,7 @@ class ConjunctionRequest(BaseModel):
     window_hours: float = Field(default=config.DEFAULT_WINDOW_HOURS, gt=0, le=336)
     step_seconds: float = Field(default=config.DEFAULT_STEP_SECONDS, gt=0, le=3600)
     use_sample_data: bool = False
+    use_snapshot_data: bool = False
     force_refresh: bool = False
     allow_assumed_sigma: bool = False
     assumed_sigma_km: Optional[float] = Field(default=None, gt=0)
@@ -127,6 +128,33 @@ class ScreenedObjectPosition(BaseModel):
     name: str
     position_km: List[float]
     altitude_km: float
+
+
+class OrbitTrackResponse(BaseModel):
+    """Read-only SGP4 orbital arcs (1 period, 30s steps) & TCA separation curve (±5m, 1s steps)."""
+
+    run_id: str
+    norad_id_a: str
+    object_a: str
+    period_a_seconds: float
+    norad_id_b: str
+    object_b: str
+    period_b_seconds: float
+    tca_iso: str
+    tca_offset_seconds: float
+    gmst_rad_at_tca: float
+    arc_step_seconds: float = 30.0
+    arc_t_offsets_from_tca_s_a: List[float]
+    arc_positions_a_km: List[List[float]]
+    arc_t_offsets_from_tca_s_b: List[float]
+    arc_positions_b_km: List[List[float]]
+    separation_t_offsets_from_tca_s: List[float]
+    separation_distances_km: List[float]
+    separation_min_km: float
+    separation_min_offset_s: float
+    reported_miss_distance_km: Optional[float] = None
+    min_mismatch_km: Optional[float] = None
+    tracked_positions_at_tca: List[ScreenedObjectPosition] = Field(default_factory=list)
 
 
 class ConjunctionResponse(BaseModel):
@@ -147,6 +175,8 @@ class HealthResponse(BaseModel):
     status: str
     version: str
     sample_data_available: bool
+    snapshot_data_available: bool = False
+    snapshot_date: Optional[str] = None
 
 
 class ScreeningJobStatus(BaseModel):
@@ -582,6 +612,8 @@ class TelemetryStatusResponse(BaseModel):
     error_code: Optional[str] = None
     error_message: Optional[str] = None
     sample_data_available: bool = False
+    snapshot_data_available: bool = False
+    snapshot_date: Optional[str] = None
     refresh_interval_seconds: int = config.TELEMETRY_REFRESH_SECONDS
     cooldown_remaining_seconds: Optional[float] = None
 

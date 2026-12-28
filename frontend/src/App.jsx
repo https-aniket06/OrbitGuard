@@ -1,11 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
-import { AlertTriangle, Bell, Compass, Download, FileSpreadsheet, FileText, History, Radio, Satellite } from "lucide-react";
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  Bell,
+  Compass,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  History,
+  Layers,
+  ListOrdered,
+  Orbit,
+  RefreshCw,
+  Satellite,
+  X,
+} from "lucide-react";
 
 import {
   cancelScreeningJob,
   getHealth,
   getOrbitPositions,
+  getOrbitTrack,
   getScreeningJob,
   getTelemetryStatus,
   refreshTelemetry,
@@ -16,21 +32,24 @@ import {
   CATALOG_GROUPS,
   PROJECTION_VIEWS,
   deriveMetrics,
+  fmt,
   isoStamp,
   isoTime,
 } from "./constants";
 
-import ControlDeck from "./components/ControlDeck";
-import DeckHeader from "./components/DeckHeader";
+import ChartsPanel from "./components/ChartsPanel";
+import CompassControls from "./components/CompassControls";
+import DetailCard from "./components/DetailCard";
 import FlightDrawer from "./components/FlightDrawer";
+import GlobeStage from "./components/GlobeStage";
 import GuidedDemoBar from "./components/GuidedDemoBar";
 import HistoryPanel from "./components/HistoryPanel";
-import MonitoringPanel from "./components/MonitoringPanel";
 import KpiStrip from "./components/KpiStrip";
-import LedgerPanel from "./components/LedgerPanel";
-import Panel from "./components/Panel";
-import ParticleField from "./components/ParticleField";
+import LeftControlsRail from "./components/LeftControlsRail";
+import MonitoringPanel from "./components/MonitoringPanel";
 import Projection from "./components/Projection";
+import RiskTable from "./components/RiskTable";
+import TelemetryCard from "./components/TelemetryCard";
 import ThreatDock from "./components/ThreatDock";
 import Toasts from "./components/Toasts";
 
@@ -54,9 +73,9 @@ export default function App() {
   }, []);
 
   const pushToast = useCallback(
-    ({ tone = "info", title, message, ttl = 7000 }) => {
+    ({ tone = "info", title, message, ttl = 6500 }) => {
       const id = ++toastId.current;
-      setToasts((current) => [...current.slice(-3), { id, tone, title, message }]);
+      setToasts((current) => [...current.slice(-2), { id, tone, title, message }]);
       if (ttl) setTimeout(() => dismissToast(id), ttl);
     },
     [dismissToast],
@@ -66,14 +85,14 @@ export default function App() {
   const [health, setHealth] = useState({
     status: "checking",
     version: "—",
-    sample_data_available: false,
+    sample_data_available: true,
+    snapshot_data_available: true,
+    snapshot_date: "2026-12-27",
   });
-  // Only toast about a lost backend once per outage, not every 30s.
   const wasDown = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
-
     const check = async () => {
       try {
         const data = await getHealth();
@@ -82,17 +101,34 @@ export default function App() {
           status: data.status ?? "ok",
           version: data.version ? `v${data.version}` : "—",
           sample_data_available: Boolean(data.sample_data_available),
+          snapshot_data_available: Boolean(data.snapshot_data_available),
+          snapshot_date: data.snapshot_date ?? "2026-12-27",
         });
         if (wasDown.current) {
           wasDown.current = false;
-          pushToast({ tone: "success", title: "BACKEND RECONNECTED", message: "Screening pipeline is available again." });
+          pushToast({
+            tone: "success",
+            title: "API reconnected",
+            message: "Screening backend is reachable again.",
+          });
         }
       } catch (error) {
         if (cancelled) return;
-        setHealth({ status: "down", version: "—", sample_data_available: false });
+        setHealth((prev) => ({
+          ...prev,
+          status: "down",
+          version: "—",
+          sample_data_available: false,
+          snapshot_data_available: false,
+        }));
         if (!wasDown.current) {
           wasDown.current = true;
-          pushToast({ tone: "error", title: "BACKEND DISCONNECTED", message: error.message, ttl: 12000 });
+          pushToast({
+            tone: "error",
+            title: "API unreachable",
+            message: error.message,
+            ttl: 12000,
+          });
         }
       }
     };
@@ -105,12 +141,13 @@ export default function App() {
     };
   }, [pushToast]);
 
-  /* ---------------- pipeline controls ---------------- */
+  /* ---------------- pipeline controls (default to offline SNAPSHOT mode) ---------------- */
   const [controls, setControls] = useState({
     group: "stations",
     thresholdKm: 25,
     windowHours: 72,
     stepSeconds: 60,
+    useSnapshotData: true,
     useSampleData: false,
     forceRefresh: false,
   });
@@ -119,7 +156,7 @@ export default function App() {
     setControls((current) => ({ ...current, [key]: value }));
   }, []);
 
-  /* ---------------- telemetry status polling ---------------- */
+  /* ---------------- telemetry polling ---------------- */
   const [telemetry, setTelemetry] = useState(null);
   const [telemetryRefreshing, setTelemetryRefreshing] = useState(false);
 
@@ -130,7 +167,11 @@ export default function App() {
     const pollTelemetry = async () => {
       try {
         const data = await getTelemetryStatus(
-          { group: controls.group, useSampleData: controls.useSampleData },
+          {
+            group: controls.group,
+            useSampleData: controls.useSampleData,
+            useSnapshotData: controls.useSnapshotData,
+          },
           { signal: controller.signal },
         );
         if (!cancelled) setTelemetry(data);
@@ -139,7 +180,12 @@ export default function App() {
           setTelemetry((prev) =>
             prev
               ? { ...prev, status: "OFFLINE", error_message: "Telemetry endpoint unreachable." }
-              : { status: "OFFLINE", source: "none", record_count: 0, error_message: "Telemetry endpoint unreachable." },
+              : {
+                  status: "OFFLINE",
+                  source: "none",
+                  record_count: 0,
+                  error_message: "Telemetry endpoint unreachable.",
+                },
           );
         }
       }
@@ -152,7 +198,7 @@ export default function App() {
       controller.abort();
       clearInterval(timer);
     };
-  }, [controls.group, controls.useSampleData]);
+  }, [controls.group, controls.useSampleData, controls.useSnapshotData]);
 
   const handleRefreshTelemetry = useCallback(async () => {
     setTelemetryRefreshing(true);
@@ -160,51 +206,66 @@ export default function App() {
       const resp = await refreshTelemetry({
         group: controls.group,
         useSampleData: controls.useSampleData,
+        useSnapshotData: controls.useSnapshotData,
         forceRefresh: true,
       });
       if (resp?.telemetry) {
         setTelemetry(resp.telemetry);
-        const st = resp.telemetry.status;
         pushToast({
-          tone: st === "LIVE" || st === "SAMPLE" || st === "CACHED" ? "success" : "warn",
-          title: `TELEMETRY ${st}`,
-          message: resp.telemetry.error_message || `${resp.telemetry.record_count} TLE records ready (${resp.telemetry.source}).`,
+          tone:
+            resp.telemetry.status === "LIVE" ||
+            resp.telemetry.status === "SNAPSHOT" ||
+            resp.telemetry.status === "SAMPLE" ||
+            resp.telemetry.status === "CACHED"
+              ? "success"
+              : "warn",
+          title: `Telemetry ${resp.telemetry.status}`,
+          message:
+            resp.telemetry.error_message ||
+            `${resp.telemetry.record_count} TLE records ready (${resp.telemetry.source}).`,
         });
       }
     } catch (error) {
-      pushToast({ tone: "error", title: "TELEMETRY REFRESH FAILED", message: error.message });
+      pushToast({ tone: "error", title: "Telemetry refresh failed", message: error.message });
     } finally {
       setTelemetryRefreshing(false);
     }
-  }, [controls.group, controls.useSampleData, pushToast]);
+  }, [controls.group, controls.useSampleData, controls.useSnapshotData, pushToast]);
 
-  /* ---------------- screening results ---------------- */
-  const [result, setResult] = useState(null); // full ConjunctionResponse
+  /* ---------------- screening state ---------------- */
+  const [result, setResult] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [progress, setProgress] = useState({ value: null, label: "IDLE" });
+  const [apiError, setApiError] = useState(null);
+  const [progress, setProgress] = useState({ value: null, label: "Idle" });
   const activeJobIdRef = useRef(null);
   const [selected, setSelected] = useState(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [filter, setFilter] = useState("All");
   const [query, setQuery] = useState("");
+  const [activeView, setActiveView] = useState("overview"); // "overview" | "projections" | "queue" | "history" | "monitoring"
   const [projectionView, setProjectionView] = useState(PROJECTION_VIEWS[0]);
-  const [activeView, setActiveView] = useState("screening"); // "screening" | "history"
   const [simOffsetHours, setSimOffsetHours] = useState(0);
   const [livePositions, setLivePositions] = useState(null);
+  const [pipelineOpen, setPipelineOpen] = useState(false);
+  const [metricsOpen, setMetricsOpen] = useState(false);
   const [demoOpen, setDemoOpen] = useState(false);
   const [demoStep, setDemoStep] = useState(0);
 
-  const handleResetDemo = useCallback(() => {
-    setDemoStep(0);
-    setSelected(null);
-    setActiveView("screening");
-    setProjectionView(PROJECTION_VIEWS[0]);
-    setFilter("All");
-    setQuery("");
-  }, []);
+  /* ---------------- globe display controls ---------------- */
+  const globeRef = useRef(null);
+  const [showAllNodes, setShowAllNodes] = useState(true);
+  const [showOrbits, setShowOrbits] = useState(true);
+  const [zoom, setZoom] = useState(1);
+  const [rotation, setRotation] = useState(0);
+  const [autoRotate, setAutoRotate] = useState(false);
+  const [selectedTrack, setSelectedTrack] = useState(null);
 
   const events = result?.events ?? [];
   const hasRun = result !== null;
-  const effectiveMode = result?.provenance?.mode ?? (controls.useSampleData ? "SAMPLE" : "LIVE");
+  const effectiveMode =
+    result?.provenance?.mode ??
+    (controls.useSnapshotData ? "SNAPSHOT" : controls.useSampleData ? "SAMPLE" : "LIVE");
+  const snapshotDate = health.snapshot_date ?? "2026-12-27";
 
   const handleSimOffsetChange = useCallback(
     async (hours) => {
@@ -214,11 +275,118 @@ export default function App() {
         const pos = await getOrbitPositions({ runId: result.run_id, tOffsetHours: hours });
         setLivePositions(pos);
       } catch (err) {
-        pushToast({ tone: "error", title: "ORBIT PROPAGATION FAILED", message: err.message });
+        pushToast({ tone: "error", title: "Orbit propagation failed", message: err.message });
       }
     },
     [result?.run_id, pushToast],
   );
+
+  const cancelPipeline = useCallback(async () => {
+    const jid = activeJobIdRef.current;
+    if (!jid) return;
+    try {
+      await cancelScreeningJob(jid);
+      setProgress({ value: null, label: "Cancelled" });
+      pushToast({ tone: "warn", title: "Screening cancelled", message: "Job cancelled on backend." });
+    } catch {
+      // Ignore if job already finished
+    }
+  }, [pushToast]);
+
+  const runPipeline = useCallback(
+    async (overrideControls = null, { silent = false } = {}) => {
+      const cfg = overrideControls ?? controls;
+      setIsLoading(true);
+      setApiError(null);
+      setProgress({ value: null, label: "Starting job" });
+
+      try {
+        const job = await startScreeningJob(cfg);
+        activeJobIdRef.current = job.job_id;
+
+        let current = job;
+        while (current.status === "QUEUED" || current.status === "RUNNING") {
+          const countLabel =
+            current.completed_items != null && current.total_items
+              ? ` (${current.completed_items}/${current.total_items})`
+              : "";
+          setProgress({
+            value: current.progress_percent ?? null,
+            label: `${current.stage.replace(/_/g, " ").toLowerCase()}${countLabel}`,
+          });
+          await new Promise((r) => setTimeout(r, 250));
+          current = await getScreeningJob(job.job_id);
+        }
+
+        if (current.status === "CANCELLED") {
+          setProgress({ value: null, label: "Cancelled" });
+          return;
+        }
+
+        if (current.status === "FAILED" || !current.result) {
+          throw new Error(current.error || "Screening job failed on backend.");
+        }
+
+        const data = current.result;
+        setProgress({ value: 100, label: "Complete" });
+        setResult(data);
+        setSimOffsetHours(0);
+        setLivePositions(data.object_positions ?? null);
+        setFilter("All");
+        // Auto-select highest-risk event (backend score_all sorts descending by risk_score)
+        setSelected(data.events?.[0] ?? null);
+        setPipelineOpen(false);
+
+        if (!silent) {
+          const groupLabel =
+            CATALOG_GROUPS.find((g) => g.value === data.group)?.label ?? data.group;
+          if (!data.events.length) {
+            pushToast({
+              tone: "warn",
+              title: "No conjunctions found",
+              message: `Screened ${data.objects_tracked} objects in ${groupLabel} over ${data.window_hours} h within ${data.threshold_km} km.`,
+            });
+          } else {
+            const critical = data.events.filter((e) => e.urgency === "Critical").length;
+            pushToast({
+              tone: critical > 0 ? "warn" : "success",
+              title: `Screening complete — ${data.events.length} event${data.events.length === 1 ? "" : "s"}`,
+              message: `${data.objects_tracked} objects tracked (${data.provenance?.mode ?? "LIVE"}). ${critical} critical.`,
+            });
+          }
+        }
+      } catch (error) {
+        setApiError(error.message);
+        setProgress({ value: null, label: "Failed" });
+        if (!silent) {
+          pushToast({ tone: "error", title: "Screening failed", message: error.message, ttl: 12000 });
+        }
+      } finally {
+        activeJobIdRef.current = null;
+        setIsLoading(false);
+      }
+    },
+    [controls, pushToast],
+  );
+
+  /* Auto-load real CelesTrak SNAPSHOT run once on mount for offline demo readiness */
+  const didBoot = useRef(false);
+  useEffect(() => {
+    if (didBoot.current) return;
+    didBoot.current = true;
+    runPipeline(
+      {
+        group: "stations",
+        thresholdKm: 25,
+        windowHours: 72,
+        stepSeconds: 60,
+        useSnapshotData: true,
+        useSampleData: false,
+        forceRefresh: false,
+      },
+      { silent: true },
+    );
+  }, [runPipeline]);
 
   const handleLoadHistoricalRun = useCallback((detail) => {
     setResult({
@@ -232,90 +400,51 @@ export default function App() {
       provenance: detail.provenance,
       events: detail.events,
     });
-    setSelected(null);
+    setSimOffsetHours(0);
+    setLivePositions(null);
+    setSelectedTrack(null);
+    setSelected(detail.events?.[0] ?? null);
     setFilter("All");
-    setActiveView("screening");
+    setActiveView("overview");
   }, []);
 
-  const cancelPipeline = useCallback(async () => {
-    const jid = activeJobIdRef.current;
-    if (!jid) return;
-    try {
-      await cancelScreeningJob(jid);
-      setProgress({ value: null, label: "CANCELLED" });
-      pushToast({ tone: "warn", title: "SCREENING CANCELLED", message: "Backend screening job cancelled." });
-    } catch {
-      // Ignore cancel error if already finished
+  /* Fetch exact SGP4 orbit arcs + separation curve for selected pair */
+  useEffect(() => {
+    if (!result?.run_id || !selected?.norad_id_a || !selected?.norad_id_b) {
+      setSelectedTrack(null);
+      return undefined;
     }
-  }, [pushToast]);
+    let cancelled = false;
+    getOrbitTrack({
+      runId: result.run_id,
+      noradIdA: selected.norad_id_a,
+      noradIdB: selected.norad_id_b,
+      tcaIso: selected.closest_approach_iso,
+      includeTracked: true,
+    })
+      .then((data) => {
+        if (!cancelled) setSelectedTrack(data);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedTrack(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [result?.run_id, selected?.norad_id_a, selected?.norad_id_b, selected?.closest_approach_iso]);
 
-  const runPipeline = useCallback(async () => {
-    setIsLoading(true);
-    setSelected(null);
-    setProgress({ value: null, label: "STARTING JOB" });
+  const handleResetDemo = useCallback(() => {
+    setDemoStep(0);
+    setSelected(events[0] ?? null);
+    setActiveView("overview");
+    setProjectionView(PROJECTION_VIEWS[0]);
+    setFilter("All");
+    setQuery("");
+    setZoom(1);
+    setRotation(0);
+  }, [events]);
 
-    try {
-      const job = await startScreeningJob(controls);
-      activeJobIdRef.current = job.job_id;
-
-      let current = job;
-      while (current.status === "QUEUED" || current.status === "RUNNING") {
-        const countLabel =
-          current.completed_items != null && current.total_items
-            ? ` (${current.completed_items}/${current.total_items})`
-            : "";
-        setProgress({
-          value: current.progress_percent ?? null,
-          label: `${current.stage.replace(/_/g, " ")}${countLabel}`,
-        });
-        await new Promise((r) => setTimeout(r, 250));
-        current = await getScreeningJob(job.job_id);
-      }
-
-      if (current.status === "CANCELLED") {
-        setProgress({ value: null, label: "CANCELLED" });
-        return;
-      }
-
-      if (current.status === "FAILED" || !current.result) {
-        throw new Error(current.error || "Screening job failed on backend.");
-      }
-
-      const data = current.result;
-      setProgress({ value: 100, label: "COMPLETE" });
-      setResult(data);
-      setSimOffsetHours(0);
-      setLivePositions(data.object_positions ?? null);
-      setFilter("All");
-
-      const groupLabel =
-        CATALOG_GROUPS.find((g) => g.value === data.group)?.label ?? data.group;
-
-      if (!data.events.length) {
-        pushToast({
-          tone: "warn",
-          title: "NO CONJUNCTIONS FOUND",
-          message: `Screened ${data.objects_tracked} objects in "${groupLabel}" over ${data.window_hours} h. Nothing came within ${data.threshold_km} km. Try raising the distance threshold or widening the forecast window.`,
-          ttl: 11000,
-        });
-      } else {
-        const critical = data.events.filter((e) => e.urgency === "Critical").length;
-        pushToast({
-          tone: critical > 0 ? "warn" : "success",
-          title: `SCREENING COMPLETE — ${data.events.length} EVENT${data.events.length === 1 ? "" : "S"}`,
-          message: `${data.objects_tracked} objects tracked in "${groupLabel}". ${critical} critical (TCA < 6 h).`,
-        });
-      }
-    } catch (error) {
-      pushToast({ tone: "error", title: "SCREENING FAILED", message: error.message, ttl: 14000 });
-      setProgress({ value: null, label: "FAILED" });
-    } finally {
-      activeJobIdRef.current = null;
-      setIsLoading(false);
-    }
-  }, [controls, pushToast]);
-
-  /* ---------------- search + urgency filtering ---------------- */
+  /* ---------------- filtered events & KPI metrics ---------------- */
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return events.filter((event) => {
@@ -332,14 +461,17 @@ export default function App() {
     [events, result],
   );
 
-  /* ---------------- export ---------------- */
-  const exportReport = useCallback(() => {
+  const selectedObjectPos = useMemo(() => {
+    if (!selected || !result?.object_positions?.length) return null;
+    return (
+      result.object_positions.find((p) => p.norad_id === selected.norad_id_a) ?? null
+    );
+  }, [selected, result]);
+
+  /* ---------------- exports ---------------- */
+  const exportJson = useCallback(() => {
     if (!result) {
-      pushToast({
-        tone: "info",
-        title: "NOTHING TO EXPORT",
-        message: "Run the screening pipeline first.",
-      });
+      pushToast({ tone: "info", title: "Nothing to export", message: "Run screening first." });
       return;
     }
     const url = URL.createObjectURL(
@@ -350,150 +482,281 @@ export default function App() {
     a.download = `orbitguard-${result.group}-${result.generated_at_iso.slice(0, 19).replace(/[:]/g, "")}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    pushToast({ tone: "success", title: "REPORT EXPORTED", message: `${result.events.length} events written to JSON.` });
+    pushToast({ tone: "success", title: "JSON exported", message: `${result.events.length} events saved.` });
   }, [result, pushToast]);
 
   const exportCsv = useCallback(() => {
     if (!result) {
-      pushToast({ tone: "info", title: "NOTHING TO EXPORT", message: "Run the screening pipeline first." });
+      pushToast({ tone: "info", title: "Nothing to export", message: "Run screening first." });
       return;
     }
     exportCsvReport(result);
-    pushToast({ tone: "success", title: "CSV EXPORTED", message: `${result.events.length} events written to CSV.` });
+    pushToast({ tone: "success", title: "CSV exported", message: `${result.events.length} events saved.` });
   }, [result, pushToast]);
 
   const exportPdf = useCallback(() => {
     if (!result) {
-      pushToast({ tone: "info", title: "NOTHING TO EXPORT", message: "Run the screening pipeline first." });
+      pushToast({ tone: "info", title: "Nothing to export", message: "Run screening first." });
       return;
     }
     const opened = exportPdfReport(result);
     if (!opened) {
-      pushToast({ tone: "warn", title: "POPUP BLOCKED", message: "Allow popups to open the printable PDF report." });
+      pushToast({ tone: "warn", title: "Popup blocked", message: "Allow popups for the printable PDF report." });
     }
   }, [result, pushToast]);
 
-  return (
-    <main className="command-deck">
-      <ParticleField />
+  const lastUpdateLabel = result?.provenance?.retrieved_at_iso
+    ? isoStamp(result.provenance.retrieved_at_iso)
+    : telemetry?.last_successful_fetch
+      ? isoStamp(telemetry.last_successful_fetch)
+      : "—";
 
-      <DeckHeader
-        health={health}
-        utc={utc}
-        events={events}
-        useSampleData={controls.useSampleData}
-        telemetry={telemetry}
+  const staleCount = result?.provenance?.stale_objects_count ?? 0;
+  const criticalEvents = events.filter((e) => e.urgency === "Critical");
+  const criticalCount = criticalEvents.length;
+  const headline = criticalEvents[0] ?? events[0] ?? null;
+
+  const modeBadgeLabel =
+    effectiveMode === "SNAPSHOT"
+      ? `SNAPSHOT · ${snapshotDate}`
+      : effectiveMode;
+
+  return (
+    <div className="mc-shell">
+      {/* Full-viewport 3D Earth background */}
+      <GlobeStage
+        ref={globeRef}
+        objectPositions={livePositions ?? result?.object_positions ?? []}
+        positionsTimestampIso={result?.positions_timestamp_iso ?? result?.generated_at_iso ?? null}
+        events={filter === "All" ? events : filtered}
+        selected={selected}
+        onSelectEvent={(ev) => setSelected(ev)}
+        track={selectedTrack}
+        showAllNodes={showAllNodes}
+        showOrbits={showOrbits}
+        autoRotate={autoRotate}
+        onCameraChange={({ zoom: z, lng }) => {
+          if (Number.isFinite(z)) setZoom(z);
+          if (Number.isFinite(lng)) setRotation(Math.round(lng));
+        }}
       />
 
-      <div className="deck-layout">
-        <ThreatDock
-          events={events}
-          filtered={filtered}
-          selected={selected}
-          onSelect={setSelected}
-          hasRun={hasRun}
-          lastRunTime={result ? `${isoTime(result.generated_at_iso)}Z` : null}
-        />
-
-        <section className="main-deck">
-          <div className="deck-title">
-            <div>
-              <p className="section-kicker">ORBITAL SITUATIONAL AWARENESS</p>
-              <h2>
-                Conjunction <span>Command Center</span>
-              </h2>
-            </div>
-            <div className="title-actions">
-              <div className="deck-mode-tabs">
-                <button
-                  className={activeView === "screening" ? "active" : ""}
-                  onClick={() => setActiveView("screening")}
-                >
-                  <Satellite size={12} /> SCREENING
-                </button>
-                <button
-                  className={activeView === "history" ? "active" : ""}
-                  onClick={() => setActiveView("history")}
-                >
-                  <History size={12} /> HISTORY
-                </button>
-                <button
-                  className={activeView === "monitoring" ? "active" : ""}
-                  onClick={() => setActiveView("monitoring")}
-                >
-                  <Bell size={12} /> MONITORING
-                </button>
-                <button
-                  className={demoOpen ? "active" : ""}
-                  onClick={() => setDemoOpen((o) => !o)}
-                  title="Toggle Guided Jury Presentation Mode"
-                >
-                  <Compass size={12} /> DEMO GUIDE
-                </button>
-              </div>
-              <span className={effectiveMode === "SAMPLE" || telemetry?.status === "STALE" || telemetry?.status === "OFFLINE" || telemetry?.status === "ERROR" ? "mode-indicator sample" : "mode-indicator"}>
-                <motion.i
-                  className="telemetry-pulse"
-                  animate={{
-                    opacity: [0.35, 1, 0.35],
-                    scale: [1, 1.35, 1],
-                    backgroundColor:
-                      effectiveMode === "SAMPLE"
-                        ? ["#d7a33d", "#e5b85c", "#d7a33d"]
-                        : telemetry?.status === "LIVE"
-                          ? ["#74b49b", "#98d9d1", "#74b49b"]
-                          : ["#d7a33d", "#e54657", "#d7a33d"],
-                  }}
-                  transition={{ duration: 2, repeat: Infinity }}
-                />
-                <Radio size={13} />{" "}
-                {effectiveMode === "SAMPLE"
-                  ? "SAMPLE MODE"
-                  : telemetry?.status === "LIVE"
-                    ? "LIVE TELEMETRY"
-                    : telemetry?.status
-                      ? `TELEMETRY: ${telemetry.status}`
-                      : "CHECKING TELEMETRY"}
-              </span>
-              <button onClick={exportReport} aria-label="Export screening report" title="Export screening report as JSON">
-                <Download size={15} />
-              </button>
-              <button onClick={exportCsv} aria-label="Export CSV report" title="Export screening report as CSV">
-                <FileSpreadsheet size={15} />
-              </button>
-              <button onClick={exportPdf} aria-label="Export PDF report" title="Print / Export screening report as PDF">
-                <FileText size={15} />
-              </button>
-            </div>
+      {/* Top Navigation Bar */}
+      <header className="mc-topbar">
+        <div className="mc-brand">
+          <div className="brand-glyph" aria-hidden="true">
+            <Orbit size={20} strokeWidth={1.5} />
           </div>
+          <div className="brand-text-stack">
+            <div className="brand-name-row">
+              <span className="brand-name">ORBITGUARD</span>
+              <span
+                className={`env-badge ${
+                  effectiveMode === "SAMPLE"
+                    ? "is-sample"
+                    : effectiveMode === "SNAPSHOT"
+                      ? "is-snapshot"
+                      : "is-live"
+                }`}
+                title={
+                  effectiveMode === "SNAPSHOT"
+                    ? `Bundled real CelesTrak TLE snapshot (${snapshotDate})`
+                    : effectiveMode === "SAMPLE"
+                      ? "Bundled legacy sample_tles.txt"
+                      : "Live CelesTrak TLEs"
+                }
+              >
+                {modeBadgeLabel}
+              </span>
+            </div>
+            <span className="brand-sub-team">
+              Team: Meraki Prime · API {health.status === "ok" ? health.version : "offline"}
+            </span>
+          </div>
+        </div>
 
-          <GuidedDemoBar
-            open={demoOpen}
-            stepIndex={demoStep}
-            onStepChange={setDemoStep}
-            onResetDemo={handleResetDemo}
-            onClose={() => setDemoOpen(false)}
-            mode={effectiveMode}
+        <nav className="pill-nav glass-panel" aria-label="Primary navigation">
+          <button
+            type="button"
+            className={`pill-nav-btn ${activeView === "overview" ? "is-active" : ""}`}
+            onClick={() => setActiveView("overview")}
+          >
+            <i className="nav-dot" aria-hidden="true" />
+            <span>Overview</span>
+          </button>
+          <button
+            type="button"
+            className={`pill-nav-btn ${activeView === "projections" ? "is-active" : ""}`}
+            onClick={() => setActiveView("projections")}
+          >
+            <Layers size={13} strokeWidth={1.5} aria-hidden="true" />
+            <span>Projections</span>
+          </button>
+          <button
+            type="button"
+            className={`pill-nav-btn ${activeView === "queue" ? "is-active" : ""}`}
+            onClick={() => setActiveView("queue")}
+          >
+            <ListOrdered size={13} strokeWidth={1.5} aria-hidden="true" />
+            <span>Queue</span>
+          </button>
+          <button
+            type="button"
+            className={`pill-nav-btn ${activeView === "history" ? "is-active" : ""}`}
+            onClick={() => setActiveView("history")}
+          >
+            <History size={13} strokeWidth={1.5} aria-hidden="true" />
+            <span>History</span>
+          </button>
+          <button
+            type="button"
+            className={`pill-nav-btn ${activeView === "monitoring" ? "is-active" : ""}`}
+            onClick={() => setActiveView("monitoring")}
+          >
+            <Bell size={13} strokeWidth={1.5} aria-hidden="true" />
+            <span>Monitoring</span>
+          </button>
+        </nav>
+
+        <div className="top-actions glass-panel">
+          <button
+            type="button"
+            className={`icon-ctrl-btn ${metricsOpen ? "is-active" : ""}`}
+            onClick={() => setMetricsOpen((o) => !o)}
+            title="Toggle KPI metrics & data provenance"
+            aria-label="Toggle KPI metrics and provenance"
+            aria-pressed={metricsOpen}
+          >
+            <BarChart3 size={15} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-ctrl-btn"
+            onClick={handleRefreshTelemetry}
+            disabled={telemetryRefreshing || health.status !== "ok"}
+            title="Refresh TLE telemetry"
+            aria-label="Refresh TLE telemetry"
+          >
+            <RefreshCw size={15} strokeWidth={1.5} className={telemetryRefreshing ? "spin" : ""} />
+          </button>
+          <button
+            type="button"
+            className={`icon-ctrl-btn ${demoOpen ? "is-active" : ""}`}
+            onClick={() => setDemoOpen((o) => !o)}
+            title="Toggle guided demo bar"
+            aria-label="Toggle guided demo bar"
+            aria-pressed={demoOpen}
+          >
+            <Compass size={15} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-ctrl-btn"
+            onClick={exportJson}
+            title="Export screening JSON"
+            aria-label="Export screening JSON"
+          >
+            <Download size={15} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-ctrl-btn"
+            onClick={exportCsv}
+            title="Export screening CSV"
+            aria-label="Export screening CSV"
+          >
+            <FileSpreadsheet size={15} strokeWidth={1.5} />
+          </button>
+          <button
+            type="button"
+            className="icon-ctrl-btn"
+            onClick={exportPdf}
+            title="Print / Export PDF report"
+            aria-label="Print or export PDF report"
+          >
+            <FileText size={15} strokeWidth={1.5} />
+          </button>
+        </div>
+      </header>
+
+      {/* Subtle Threat Ribbon (restored from DeckHeader) */}
+      <div className="mc-threat-ribbon" aria-live="polite">
+        <AlertTriangle size={12} strokeWidth={1.6} className={criticalCount > 0 ? "red-icon" : "amber-icon"} aria-hidden="true" />
+        <div className="mc-ribbon-track">
+          <div className="mc-ribbon-scroll">
+            <span>
+              <strong>{String(criticalCount).padStart(2, "0")} CRITICAL</strong>
+              {headline ? (
+                <>
+                  {" "}· {headline.object_a} × {headline.object_b} ·{" "}
+                  <b className="tabular">{fmt(headline.miss_distance_km, 2)} km</b>
+                </>
+              ) : (
+                " · No events in current screening set"
+              )}
+            </span>
+            <span aria-hidden="true">
+              <strong>{String(criticalCount).padStart(2, "0")} CRITICAL</strong>
+              {headline ? (
+                <>
+                  {" "}· {headline.object_a} × {headline.object_b} ·{" "}
+                  <b className="tabular">{fmt(headline.miss_distance_km, 2)} km</b>
+                </>
+              ) : (
+                " · No events in current screening set"
+              )}
+            </span>
+          </div>
+        </div>
+        <span className="mc-ribbon-right tabular">
+          FEED: {telemetry?.status ?? "CHECKING"} ({telemetry?.record_count ?? 0})
+        </span>
+      </div>
+
+      {/* Collapsible KPI Metrics & Provenance Drawer Overlay */}
+      {metricsOpen ? (
+        <div className="mc-metrics-overlay glass-panel" role="dialog" aria-label="KPI metrics and data provenance">
+          <div className="popover-head">
+            <div>
+              <span className="section-label">Mission KPIs &amp; Data Provenance</span>
+              <p className="popover-sub">Derived directly from the active screening run</p>
+            </div>
+            <button
+              type="button"
+              className="icon-ctrl-btn sm"
+              onClick={() => setMetricsOpen(false)}
+              aria-label="Close KPI metrics"
+            >
+              <X size={15} strokeWidth={1.5} />
+            </button>
+          </div>
+          <KpiStrip
+            metrics={metrics}
+            thresholdKm={result?.threshold_km ?? controls.thresholdKm}
+            hasRun={hasRun}
           />
-
           {result?.provenance ? (
-            <div className={`provenance-banner ${result.provenance.mode === "SAMPLE" ? "sample" : ""}`}>
+            <div
+              className={`provenance-strip ${
+                result.provenance.mode === "SAMPLE" ? "is-sample" : result.provenance.mode === "SNAPSHOT" ? "is-snapshot" : ""
+              }`}
+            >
               <div>
                 <span className={`mode-badge ${result.provenance.mode === "SAMPLE" ? "sample" : "live"}`}>
                   {result.provenance.mode}
                 </span>
-                <b>SOURCE: {result.provenance.data_source}</b>
-                <span>RETRIEVED: {isoStamp(result.provenance.retrieved_at_iso)}</span>
+                <strong>Source: {result.provenance.data_source}</strong>
+                <span className="tabular">Retrieved: {isoStamp(result.provenance.retrieved_at_iso)}</span>
                 <span>
-                  COVARIANCE: {result.provenance.covariance_available ? "AVAILABLE" : "UNAVAILABLE (Pc NOT COMPUTED)"}
+                  Covariance: {result.provenance.covariance_available ? "Available" : "Unavailable (Pc not computed)"}
                 </span>
               </div>
-              {result.provenance.stale_objects_count > 0 || result.provenance.api_fetch_error ? (
-                <div className="provenance-warn">
+              {staleCount > 0 || result.provenance.api_fetch_error ? (
+                <div className="provenance-warn-line">
                   <AlertTriangle size={13} />
                   <span>
-                    {result.provenance.stale_objects_count > 0
-                      ? `${result.provenance.stale_objects_count} stale TLE(s) (>${result.provenance.stale_tle_threshold_hours}h old). `
+                    {staleCount > 0
+                      ? `${staleCount} stale TLE(s) (>${result.provenance.stale_tle_threshold_hours}h old). `
                       : ""}
                     {result.provenance.api_fetch_error ? `API fetch note: ${result.provenance.api_fetch_error}` : ""}
                   </span>
@@ -501,24 +764,177 @@ export default function App() {
               ) : null}
             </div>
           ) : null}
+        </div>
+      ) : null}
 
-          {activeView === "history" ? (
-            <HistoryPanel
-              onLoadRun={handleLoadHistoricalRun}
-              onSelectEvent={(ev) => setSelected(ev)}
-              pushToast={pushToast}
+      {/* Main Content */}
+      {activeView === "overview" ? (
+        <main className="mc-stage">
+          {/* Upper-left system status card + left rail */}
+          <div className="mc-left-column">
+            <section className="status-card glass-panel" aria-label="System status">
+              <div className="status-card-top">
+                <span
+                  className={`live-indicator ${
+                    health.status === "ok" ? (staleCount > 0 ? "is-warn" : "is-ok") : "is-err"
+                  }`}
+                >
+                  <i aria-hidden="true" />
+                  <span>
+                    {health.status === "ok"
+                      ? isLoading
+                        ? "Screening…"
+                        : staleCount > 0
+                          ? "Stale TLEs"
+                          : "System Nominal"
+                      : health.status === "checking"
+                        ? "Connecting…"
+                        : "Backend Offline"}
+                  </span>
+                </span>
+                <span className="status-clock tabular">{utc}Z</span>
+              </div>
+
+              <div className="status-metrics tabular">
+                <div className="status-metric">
+                  <Satellite size={13} strokeWidth={1.5} className="cyan-icon" aria-hidden="true" />
+                  <div>
+                    <strong>{result?.objects_tracked ?? telemetry?.record_count ?? "—"}</strong>
+                    <span>Tracked</span>
+                  </div>
+                </div>
+                <div className="status-metric">
+                  <AlertTriangle
+                    size={13}
+                    strokeWidth={1.5}
+                    className={criticalCount > 0 ? "red-icon" : "amber-icon"}
+                    aria-hidden="true"
+                  />
+                  <div>
+                    <strong>{hasRun ? events.length : "—"}</strong>
+                    <span>Events ({criticalCount} crit)</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="status-meta-line tabular">
+                <span>TLE update: {lastUpdateLabel}</span>
+                {result?.provenance?.max_tle_age_hours != null ? (
+                  <span className={staleCount > 0 ? "amber-val" : ""}>
+                    Max age {fmt(result.provenance.max_tle_age_hours, 1)} h
+                  </span>
+                ) : null}
+              </div>
+
+              {apiError ? (
+                <div className="status-error-line" role="alert">
+                  {apiError}
+                </div>
+              ) : null}
+
+              <p className="status-disclaimer">
+                TLE/SGP4 screening is approximate — not for manoeuvre decisions.
+              </p>
+            </section>
+
+            <LeftControlsRail
+              controls={controls}
+              setControl={setControl}
+              onRun={() => runPipeline()}
+              onCancel={cancelPipeline}
+              isLoading={isLoading}
+              progress={progress}
+              health={health}
+              telemetry={telemetry}
+              telemetryRefreshing={telemetryRefreshing}
+              onRefreshTelemetry={handleRefreshTelemetry}
+              filter={filter}
+              onFilterChange={setFilter}
+              showAllNodes={showAllNodes}
+              onToggleAllNodes={() => setShowAllNodes((v) => !v)}
+              showOrbits={showOrbits}
+              onToggleOrbits={() => setShowOrbits((v) => !v)}
+              pipelineOpen={pipelineOpen}
+              onTogglePipeline={() => setPipelineOpen((v) => !v)}
             />
-          ) : activeView === "monitoring" ? (
-            <MonitoringPanel useSampleDataDefault={controls.useSampleData} pushToast={pushToast} />
-          ) : (
-            <>
-              <KpiStrip metrics={metrics} thresholdKm={controls.thresholdKm} hasRun={hasRun} />
+          </div>
 
-              <Panel className={`projection-panel ${isLoading ? "is-scanning" : ""}`}>
+          {/* Floating Demo Bar if toggled */}
+          {demoOpen ? (
+            <div className="mc-demo-float">
+              <GuidedDemoBar
+                open={demoOpen}
+                stepIndex={demoStep}
+                onStepChange={setDemoStep}
+                onResetDemo={handleResetDemo}
+                onClose={() => setDemoOpen(false)}
+                mode={effectiveMode}
+              />
+            </div>
+          ) : null}
+
+          {/* Right column: detail card + edge zoom/compass controls */}
+          <div className="mc-right-column">
+            <DetailCard
+              event={selected}
+              thresholdKm={result?.threshold_km ?? controls.thresholdKm}
+              onOpenDrawer={() => setDrawerOpen(true)}
+              isLoading={isLoading}
+            />
+
+            <CompassControls
+              zoom={zoom}
+              rotation={rotation}
+              autoRotate={autoRotate}
+              onZoomIn={() => globeRef.current?.zoomIn()}
+              onZoomOut={() => globeRef.current?.zoomOut()}
+              onResetView={() => {
+                setAutoRotate(false);
+                globeRef.current?.resetView();
+              }}
+              onToggleRotate={() => setAutoRotate((r) => !r)}
+            />
+          </div>
+
+          {/* Bottom Dock: 3 balanced frosted panels */}
+          <footer className="mc-bottom-dock">
+            <TelemetryCard event={selected} objectPosition={selectedObjectPos} />
+
+            <RiskTable
+              events={events}
+              filtered={filtered}
+              selected={selected}
+              onSelect={(ev) => setSelected(ev)}
+              onOpenDetail={(ev) => {
+                setSelected(ev);
+                setDrawerOpen(true);
+              }}
+              query={query}
+              onQueryChange={setQuery}
+              filter={filter}
+              onFilterChange={setFilter}
+              hasRun={hasRun}
+              isLoading={isLoading}
+            />
+
+            <ChartsPanel
+              runId={result?.run_id ?? null}
+              events={events}
+              selected={selected}
+              onSelect={(ev) => setSelected(ev)}
+            />
+          </footer>
+        </main>
+      ) : (
+        <main className="mc-subview">
+          <div className="mc-subview-inner">
+            {activeView === "projections" ? (
+              <div className="glass-panel subview-card">
                 <div className="projection-tabs">
                   {PROJECTION_VIEWS.map((view) => (
                     <button
                       key={view}
+                      type="button"
                       className={projectionView === view ? "active" : ""}
                       onClick={() => setProjectionView(view)}
                     >
@@ -526,80 +942,69 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-                <AnimatePresence mode="wait">
-                  <motion.div
-                    key={projectionView}
-                    initial={{ opacity: 0, x: 18 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -18 }}
-                    transition={{ duration: 0.28 }}
-                  >
-                    <Projection
-                      view={projectionView}
-                      events={events}
-                      objectPositions={livePositions ?? result?.object_positions ?? []}
-                      selected={selected}
-                      onSelect={setSelected}
-                      objectsTracked={result?.objects_tracked ?? 0}
-                      windowHours={result?.window_hours ?? controls.windowHours}
-                      thresholdKm={result?.threshold_km ?? controls.thresholdKm}
-                      generatedAt={result?.generated_at_iso ?? null}
-                      mode={effectiveMode}
-                      simOffsetHours={simOffsetHours}
-                      onSimOffsetChange={handleSimOffsetChange}
-                      canScrubTime={Boolean(result?.run_id)}
-                    />
-                  </motion.div>
-                </AnimatePresence>
-                {isLoading ? (
-                  <motion.div
-                    className="scanline-beam"
-                    initial={{ y: "-10%" }}
-                    animate={{ y: "110%" }}
-                    transition={{ duration: 0.9, ease: "linear", repeat: Infinity }}
-                  />
-                ) : null}
-              </Panel>
-
-              <LedgerPanel
-                events={events}
-                filtered={filtered}
-                selected={selected}
-                onSelect={setSelected}
-                query={query}
-                onQueryChange={setQuery}
-                filter={filter}
-                onFilterChange={setFilter}
-                hasRun={hasRun}
+                <Projection
+                  view={projectionView}
+                  events={events}
+                  objectPositions={livePositions ?? result?.object_positions ?? []}
+                  selected={selected}
+                  onSelect={(ev) => {
+                    setSelected(ev);
+                    setDrawerOpen(true);
+                  }}
+                  objectsTracked={result?.objects_tracked ?? 0}
+                  windowHours={result?.window_hours ?? controls.windowHours}
+                  thresholdKm={result?.threshold_km ?? controls.thresholdKm}
+                  generatedAt={result?.generated_at_iso ?? null}
+                  mode={effectiveMode}
+                  simOffsetHours={simOffsetHours}
+                  onSimOffsetChange={handleSimOffsetChange}
+                  canScrubTime={Boolean(result?.run_id)}
+                />
+              </div>
+            ) : activeView === "queue" ? (
+              <div className="glass-panel subview-card">
+                <ThreatDock
+                  events={events}
+                  filtered={filtered}
+                  selected={selected}
+                  onSelect={(ev) => {
+                    setSelected(ev);
+                    setDrawerOpen(true);
+                  }}
+                  hasRun={hasRun}
+                  lastRunTime={result ? `${isoTime(result.generated_at_iso)}Z` : null}
+                />
+              </div>
+            ) : activeView === "history" ? (
+              <HistoryPanel
+                onLoadRun={handleLoadHistoricalRun}
+                onSelectEvent={(ev) => {
+                  setSelected(ev);
+                  setDrawerOpen(true);
+                }}
+                pushToast={pushToast}
               />
-            </>
-          )}
-        </section>
+            ) : (
+              <MonitoringPanel
+                useSampleDataDefault={controls.useSampleData}
+                pushToast={pushToast}
+              />
+            )}
+          </div>
+        </main>
+      )}
 
-        <ControlDeck
-          controls={controls}
-          setControl={setControl}
-          onRun={runPipeline}
-          onCancel={cancelPipeline}
-          isLoading={isLoading}
-          progress={progress}
-          health={health}
-          telemetry={telemetry}
-          telemetryRefreshing={telemetryRefreshing}
-          onRefreshTelemetry={handleRefreshTelemetry}
-        />
-      </div>
-
+      {/* Existing rich analysis drawer (maneuvers, CDM upload, AI, pair history) */}
       <FlightDrawer
-        event={selected}
+        event={drawerOpen ? selected : null}
         thresholdKm={result?.threshold_km ?? controls.thresholdKm}
         runId={result?.run_id ?? null}
         runContext={controls}
-        onClose={() => setSelected(null)}
+        onClose={() => setDrawerOpen(false)}
         pushToast={pushToast}
       />
 
       <Toasts toasts={toasts} onDismiss={dismissToast} />
-    </main>
+    </div>
   );
 }
