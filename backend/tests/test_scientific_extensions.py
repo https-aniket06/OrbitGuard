@@ -220,7 +220,13 @@ def test_maneuver_propagation_and_secondary_screening():
         data_source="sample_file",
     )
     assert len(analysis.candidates) == 6
-    assert analysis.baseline_miss_distance_km == pytest.approx(0.5, abs=0.1)
+    # The 0.5 km offset is at the 12 h grid sample. The true minimum falls between
+    # samples: remove the along-velocity part of the offset (straight-line encounter).
+    v_rel = iss_obj.velocities_kmps[tca_idx] - cross_shifted.velocities_kmps[tca_idx]
+    v_hat = v_rel / np.linalg.norm(v_rel)
+    offset = np.array([-0.5, 0.0, 0.0])
+    expected_miss = float(np.linalg.norm(offset - (offset @ v_hat) * v_hat))
+    assert analysis.baseline_miss_distance_km == pytest.approx(expected_miss, abs=0.01)
     assert any(c.predicted_miss_distance_km > c.original_miss_distance_km + 1.0 for c in analysis.candidates)
     for c in analysis.candidates:
         assert c.feasibility_status != "FLIGHT_READY"

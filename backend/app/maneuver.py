@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from . import config
-from .conjunction import MIN_MEANINGFUL_DISTANCE_KM, _closest_approach
+from .conjunction import MIN_MEANINGFUL_DISTANCE_KM, RawConjunction, _PHI, _closest_approach
 from .models import (
     ManeuverAnalysisRequest,
     ManeuverAnalysisResponse,
@@ -104,6 +104,92 @@ def _rk4_step(r: np.ndarray, v: np.ndarray, dt: float) -> Tuple[np.ndarray, np.n
     r_next = r + (dt / 6.0) * (k1_r + 2.0 * k2_r + 2.0 * k3_r + k4_r)
     v_next = v + (dt / 6.0) * (k1_v + 2.0 * k2_v + 2.0 * k3_v + k4_v)
     return r_next, v_next
+
+
+def _hermite_states(
+    obj: PropagatedObject, i0: np.ndarray, s: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Cubic Hermite position/velocity inside grid intervals [i0, i0 + 1] at
+    fractions `s` (0..1), built from the propagated positions and velocities.
+    """
+    h = (obj.t_offsets[i0 + 1] - obj.t_offsets[i0])[:, None]
+    s = s[:, None]
+    p0, p1 = obj.positions_km[i0], obj.positions_km[i0 + 1]
+    m0, m1 = obj.velocities_kmps[i0] * h, obj.velocities_kmps[i0 + 1] * h
+    s2, s3 = s * s, s * s * s
+    pos = (2 * s3 - 3 * s2 + 1) * p0 + (s3 - 2 * s2 + s) * m0 + (3 * s2 - 2 * s3) * p1 + (s3 - s2) * m1
+    vel = (
+        (6 * s2 - 6 * s) * p0 + (3 * s2 - 4 * s + 1) * m0 + (6 * s - 6 * s2) * p1 + (3 * s2 - 2 * s) * m1
+    ) / h
+    return pos, vel
+
+
+def _refined_closest_approach(a: PropagatedObject, b: PropagatedObject) -> Optional[RawConjunction]:
+    """
+    Closest approach between two trajectories, refined between grid samples.
+
+    A crossing pair can close at ~15 km/s, so the nearest 60 s sample may be
+    hundreds of km from the true minimum. The SGP4 refinement used for screening
+    cannot be applied after a burn (the TLE does not know about it), so the
+    trajectories are interpolated instead. Use this for BOTH the baseline and the
+    post-maneuver distance so that the two are directly comparable.
+    """
+    coarse = _closest_approach(a, b)
+    if coarse is None or len(a.t_offsets) < 2:
+        return coarse
+
+    dist = np.linalg.norm(a.positions_km - b.positions_km, axis=1)
+    d = np.where(np.isfinite(dist), dist, np.inf)
+    padded = np.concatenate(([np.inf], d, [np.inf]))
+    is_min = np.isfinite(d) & (d <= padded[:-2]) & (d <= padded[2:])
+    # A sample within half a step of the true minimum is at most 12 km/s * dt further
+    # away (closing speed <= 24 km/s), so no other local minimum can hold the answer.
+    step_s = float(np.max(np.diff(a.t_offsets)))
+    is_min &= d <= coarse.miss_distance_km + max(50.0, 12.0 * step_s)
+
+    idx = np.flatnonzero(is_min)
+    i0 = np.unique(np.concatenate((idx - 1, idx)))
+    i0 = i0[(i0 >= 0) & (i0 < len(d) - 1)]
+    i0 = i0[np.isfinite(d[i0]) & np.isfinite(d[i0 + 1])]
+    if len(i0) == 0:
+        return coarse
+
+    def separation(s: np.ndarray) -> np.ndarray:
+        return np.linalg.norm(_hermite_states(a, i0, s)[0] - _hermite_states(b, i0, s)[0], axis=1)
+
+    # Golden-section search on every candidate interval at once.
+    lo, hi = np.zeros(len(i0)), np.ones(len(i0))
+    for _ in range(40):
+        c = hi - _PHI * (hi - lo)
+        e = lo + _PHI * (hi - lo)
+        left = separation(c) < separation(e)
+        hi = np.where(left, e, hi)
+        lo = np.where(left, lo, c)
+    s_best = 0.5 * (lo + hi)
+    sep = separation(s_best)
+    k = int(np.argmin(sep))
+    if float(sep[k]) >= coarse.miss_distance_km:
+        return coarse
+
+    pa, va = _hermite_states(a, i0[k : k + 1], s_best[k : k + 1])
+    pb, vb = _hermite_states(b, i0[k : k + 1], s_best[k : k + 1])
+    t0, t1 = float(a.t_offsets[i0[k]]), float(a.t_offsets[i0[k] + 1])
+    return RawConjunction(
+        norad_id_a=a.record.norad_id,
+        norad_id_b=b.record.norad_id,
+        name_a=a.record.name,
+        name_b=b.record.name,
+        miss_distance_km=float(sep[k]),
+        relative_velocity_kmps=float(np.linalg.norm(va[0] - vb[0])),
+        t_offset_seconds=t0 + float(s_best[k]) * (t1 - t0),
+        tca_refined=True,
+        refinement_method="GOLDEN_SECTION_HERMITE",
+        position_a_km=pa[0].tolist(),
+        velocity_a_kmps=va[0].tolist(),
+        position_b_km=pb[0].tolist(),
+        velocity_b_kmps=vb[0].tolist(),
+    )
 
 
 def propagate_post_maneuver(
@@ -246,8 +332,9 @@ def _screen_secondary_conjunctions(
             continue
         if norad_id in baseline_docked_ids:
             continue
-        ca = _closest_approach(maneuvered_obj, other)
-        if ca is not None and MIN_MEANINGFUL_DISTANCE_KM <= ca.miss_distance_km <= threshold_km:
+        ca = _refined_closest_approach(maneuvered_obj, other)
+        # Docked objects were excluded above, so a very small distance here is a real threat.
+        if ca is not None and ca.miss_distance_km <= threshold_km:
             tca_iso = (propagation_start + timedelta(seconds=ca.t_offset_seconds)).isoformat()
             secondaries.append(
                 SecondaryConjunction(
@@ -311,19 +398,18 @@ def _evaluate_single_burn(
         positions_km=threat_obj.positions_km[burn_idx:],
         velocities_kmps=threat_obj.velocities_kmps[burn_idx:],
     )
-    ca = _closest_approach(post_slice, threat_slice)
+    ca = _refined_closest_approach(post_slice, threat_slice)
     if ca is None:
         return post_obj, 0.0, 0.0, 100.0, None, burn_dur_s, burn_model
 
     scored = score_conjunction(ca, threshold_km=threshold_km, propagation_start=propagation_start)
-    idx_ca = int(np.argmin(np.abs(post_obj.t_offsets - ca.t_offset_seconds)))
     pc_val: Optional[float] = None
     if allow_assumed_sigma and assumed_sigma_km is not None:
         prob = assess_conjunction_probability(
-            r_a_km=post_obj.positions_km[idx_ca],
-            v_a_kmps=post_obj.velocities_kmps[idx_ca],
-            r_b_km=threat_obj.positions_km[idx_ca],
-            v_b_kmps=threat_obj.velocities_kmps[idx_ca],
+            r_a_km=np.asarray(ca.position_a_km),
+            v_a_kmps=np.asarray(ca.velocity_a_kmps),
+            r_b_km=np.asarray(ca.position_b_km),
+            v_b_kmps=np.asarray(ca.velocity_b_kmps),
             hard_body_radius_m=hard_body_radius_m,
             allow_assumed_sigma=True,
             assumed_sigma_km=assumed_sigma_km,
@@ -353,22 +439,20 @@ def analyze_avoidance_maneuvers(
         maneuver_obj = propagated[req.norad_id_a]
         threat_obj = propagated[req.norad_id_b]
 
-    baseline_ca = _closest_approach(maneuver_obj, threat_obj)
+    baseline_ca = _refined_closest_approach(maneuver_obj, threat_obj)
     if baseline_ca is None:
         raise ValueError("Could not determine baseline closest approach for the selected pair.")
 
     baseline_scored = score_conjunction(
         baseline_ca, threshold_km=req.threshold_km, propagation_start=propagation_start
     )
-    tca_idx = int(np.argmin(np.abs(maneuver_obj.t_offsets - baseline_ca.t_offset_seconds)))
-
     baseline_pc: Optional[float] = None
     if req.allow_assumed_sigma and req.assumed_sigma_km is not None:
         prob = assess_conjunction_probability(
-            r_a_km=maneuver_obj.positions_km[tca_idx],
-            v_a_kmps=maneuver_obj.velocities_kmps[tca_idx],
-            r_b_km=threat_obj.positions_km[tca_idx],
-            v_b_kmps=threat_obj.velocities_kmps[tca_idx],
+            r_a_km=np.asarray(baseline_ca.position_a_km),
+            v_a_kmps=np.asarray(baseline_ca.velocity_a_kmps),
+            r_b_km=np.asarray(baseline_ca.position_b_km),
+            v_b_kmps=np.asarray(baseline_ca.velocity_b_kmps),
             hard_body_radius_m=req.hard_body_radius_m,
             allow_assumed_sigma=True,
             assumed_sigma_km=req.assumed_sigma_km,
@@ -660,7 +744,7 @@ def simulate_maneuver_trajectory(
         maneuver_obj = propagated[req.norad_id_a]
         threat_obj = propagated[req.norad_id_b]
 
-    baseline_ca = _closest_approach(maneuver_obj, threat_obj, propagation_start=propagation_start)
+    baseline_ca = _refined_closest_approach(maneuver_obj, threat_obj)
     if baseline_ca is None:
         raise ValueError("Could not determine baseline closest approach.")
 
@@ -702,12 +786,11 @@ def simulate_maneuver_trajectory(
 
     baseline_pc: Optional[float] = None
     if req.allow_assumed_sigma and req.assumed_sigma_km is not None:
-        tca_idx = int(np.argmin(np.abs(maneuver_obj.t_offsets - tca_offset_s)))
         prob = assess_conjunction_probability(
-            r_a_km=maneuver_obj.positions_km[tca_idx],
-            v_a_kmps=maneuver_obj.velocities_kmps[tca_idx],
-            r_b_km=threat_obj.positions_km[tca_idx],
-            v_b_kmps=threat_obj.velocities_kmps[tca_idx],
+            r_a_km=np.asarray(baseline_ca.position_a_km),
+            v_a_kmps=np.asarray(baseline_ca.velocity_a_kmps),
+            r_b_km=np.asarray(baseline_ca.position_b_km),
+            v_b_kmps=np.asarray(baseline_ca.velocity_b_kmps),
             hard_body_radius_m=req.hard_body_radius_m,
             allow_assumed_sigma=True,
             assumed_sigma_km=req.assumed_sigma_km,
