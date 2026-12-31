@@ -33,7 +33,9 @@ class WatchlistScheduler:
         self._thread: Optional[threading.Thread] = None
         self._run_lock = threading.Lock()
         self._active_watchlists: set[str] = set()
-        self._last_telemetry_check_mono: float = 0.0
+        # -inf so the first check always runs, even just after the computer boots
+        # (time.monotonic() counts from boot on most systems).
+        self._last_telemetry_check_mono: float = float("-inf")
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():

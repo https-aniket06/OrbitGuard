@@ -118,7 +118,7 @@ def _row_to_watchlist(row: sqlite3.Row) -> WatchlistRecord:
 
 def _ensure_migrated(db_path: Optional[Path] = None) -> None:
     if migrations.get_schema_version(db_path) < 3:
-        _ensure_migrated(db_path)
+        migrations.run_migrations(db_path)
 
 
 def create_watchlist(

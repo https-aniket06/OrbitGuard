@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY data/sample_tles.txt ./data/sample_tles.txt
+COPY data/snapshot_tles.txt ./data/snapshot_tles.txt
 COPY run_prod.py .
 
 RUN addgroup --system orbit && adduser --system --ingroup orbit orbit \
